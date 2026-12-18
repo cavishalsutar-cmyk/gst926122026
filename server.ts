@@ -71,8 +71,9 @@ function savePersistedConfig(configFilePath: string, geminiApiKey: string): void
 const upload = multer({
   storage: multer.memoryStorage(),
   limits: {
-    fileSize: 25 * 1024 * 1024,
-    files: 40,
+    fileSize: 50 * 1024 * 1024,
+    files: 300,
+    parts: 350,
   },
 });
 
@@ -127,26 +128,28 @@ export async function startServer(options: StartServerOptions = {}): Promise<{
   });
 
   const uploadFields = upload.fields([
-    { name: 'gstr3bFiles', maxCount: 15 },
-    { name: 'gstr1Files', maxCount: 15 },
-    { name: 'gstr2bFiles', maxCount: 15 },
-    { name: 'tallySalesFiles', maxCount: 10 },
-    { name: 'tallyPurchaseFiles', maxCount: 10 },
-    { name: 'table8aFiles', maxCount: 10 },
-    { name: 'gstr9SystemFiles', maxCount: 5 },
-    { name: 'gstr3bPdfs', maxCount: 15 },
-    { name: 'gstr1Pdfs', maxCount: 15 },
-    { name: 'gstr2bExcels', maxCount: 15 },
-    { name: 'tallySalesExcels', maxCount: 10 },
-    { name: 'tallyPurchaseExcels', maxCount: 10 },
+    { name: 'gstr3bFiles', maxCount: 60 },
+    { name: 'gstr1Files', maxCount: 60 },
+    { name: 'gstr2bFiles', maxCount: 60 },
+    { name: 'tallySalesFiles', maxCount: 60 },
+    { name: 'tallyPurchaseFiles', maxCount: 60 },
+    { name: 'table8aFiles', maxCount: 60 },
+    { name: 'gstr9SystemFiles', maxCount: 30 },
+    { name: 'gstr3bPdfs', maxCount: 60 },
+    { name: 'gstr1Pdfs', maxCount: 60 },
+    { name: 'gstr2bExcels', maxCount: 60 },
+    { name: 'tallySalesExcels', maxCount: 60 },
+    { name: 'tallyPurchaseExcels', maxCount: 60 },
     { name: 'comparisonTemplate', maxCount: 1 },
   ]);
 
   const handleUploadFields: express.RequestHandler = (req, res, next) => {
     uploadFields(req, res, (err) => {
       if (err) {
-        const msg = err instanceof Error ? err.message : 'File upload failed.';
-        return res.status(400).json({ error: msg });
+        const multerErr = err as { code?: string; field?: string; message?: string };
+        const baseMsg = err instanceof Error ? err.message : 'File upload failed.';
+        const detail = multerErr.field ? ` (slot: ${multerErr.field})` : '';
+        return res.status(400).json({ error: `${baseMsg}${detail}` });
       }
       next();
     });
