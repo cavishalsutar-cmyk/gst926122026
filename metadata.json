@@ -1,0 +1,6 @@
+{
+  "name": "GST & Tally Reconciliation Ledger",
+  "description": "Extract GSTR-3B, GSTR-1, GSTR-2B, and Tally Sales & Purchase registers to populate your GST Comparison Sheet while preserving formulas and flagging variances.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

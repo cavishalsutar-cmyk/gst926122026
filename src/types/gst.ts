@@ -1,0 +1,141 @@
+export interface TaxBreakdown {
+  taxableValue: number;
+  igst: number;
+  cgst: number;
+  sgst: number;
+}
+
+export interface MonthlyGstRecord {
+  monthKey: string; // YYYY-MM, e.g. "2025-04"
+  monthLabel: string; // e.g. "April 2025"
+  fyIndex: number; // 0 (April 2025) .. 11 (March 2026)
+  salesGstr3b: TaxBreakdown | null;
+  salesGstr1: TaxBreakdown | null;
+  salesTally: TaxBreakdown | null;
+  inwardGstr2b: TaxBreakdown | null;
+  creditNote2b: TaxBreakdown | null;
+  inwardGstr3bItc: TaxBreakdown | null;
+  creditNote3bItc: TaxBreakdown | null;
+  purchaseTally: TaxBreakdown | null;
+  creditNoteTally: TaxBreakdown | null;
+  rcmDeclared3b: TaxBreakdown | null;
+  rcmClaimed3b: TaxBreakdown | null;
+}
+
+export type VarianceSeverity = 'match' | 'minor' | 'critical';
+
+export interface VarianceFlag {
+  id: string;
+  monthKey: string;
+  monthLabel: string;
+  comparison: string;
+  severity: VarianceSeverity;
+  taxableDiff: number;
+  igstDiff: number;
+  cgstDiff: number;
+  sgstDiff: number;
+  totalTaxDiff: number;
+  note: string;
+}
+
+export interface ParsedSourceInfo {
+  fileType:
+    | 'gstr3b_pdf'
+    | 'gstr1_pdf'
+    | 'gstr2b_excel'
+    | 'tally_sales'
+    | 'tally_purchase'
+    | 'table8a_register'
+    | 'gstr9_system'
+    | 'comparison_template';
+  fileName: string;
+  detectedMonths: string[];
+  mappedMonths?: string[];
+  excludedMonths?: string[];
+  targetSection?: string;
+  status?: 'mapped' | 'partial' | 'excluded' | 'empty';
+  details: string;
+}
+
+export interface Gstr9SystemSummary {
+  financialYear: string;
+  table4Outward: TaxBreakdown;
+  table5Exempt: TaxBreakdown;
+  table6aItc3b: TaxBreakdown;
+  table6bInputsItc: TaxBreakdown;
+  table8aAutoItc: TaxBreakdown;
+  table9TaxPayable: TaxBreakdown;
+  table9TaxPaidCash: TaxBreakdown;
+  table9TaxPaidItc: TaxBreakdown;
+}
+
+export interface Table8aRegisterSummary {
+  eligibleB2b: TaxBreakdown;
+  creditNotes: TaxBreakdown;
+  ineligible: TaxBreakdown;
+  netAvailable8a: TaxBreakdown;
+  rowCount: number;
+  eligibleRows: number;
+  ineligibleRows: number;
+  sheetBreakdown: Array<{
+    sheetName: string;
+    rows: number;
+    taxableValue: number;
+    totalTax: number;
+  }>;
+}
+
+export interface Gstr9RecoLine {
+  id: string;
+  tableRef: string;
+  title: string;
+  sourceALabel: string;
+  sourceA: TaxBreakdown;
+  sourceBLabel: string;
+  sourceB: TaxBreakdown;
+  taxableDiff: number;
+  igstDiff: number;
+  cgstDiff: number;
+  sgstDiff: number;
+  totalTaxDiff: number;
+  severity: VarianceSeverity;
+  note: string;
+  suggestedFilingAction: string;
+}
+
+export interface ReconciliationResponse {
+  targetScope: string;
+  usedUploadedTemplate: boolean;
+  templateSheetName: string;
+  months: MonthlyGstRecord[];
+  variances: VarianceFlag[];
+  sources: ParsedSourceInfo[];
+  warnings: string[];
+  gstr9System?: Gstr9SystemSummary | null;
+  table8aRegister?: Table8aRegisterSummary | null;
+  gstr9RecoLines?: Gstr9RecoLine[];
+  gstr9SheetName?: string;
+  workbookBase64?: string;
+  downloadId: string;
+  outputFileName: string;
+}
+
+export const FY_2025_26_MONTHS: Array<{
+  fyIndex: number;
+  monthKey: string;
+  monthLabel: string;
+  shortLabel: string;
+}> = [
+  { fyIndex: 0, monthKey: '2025-04', monthLabel: 'April 2025', shortLabel: 'Apr 2025' },
+  { fyIndex: 1, monthKey: '2025-05', monthLabel: 'May 2025', shortLabel: 'May 2025' },
+  { fyIndex: 2, monthKey: '2025-06', monthLabel: 'June 2025', shortLabel: 'Jun 2025' },
+  { fyIndex: 3, monthKey: '2025-07', monthLabel: 'July 2025', shortLabel: 'Jul 2025' },
+  { fyIndex: 4, monthKey: '2025-08', monthLabel: 'August 2025', shortLabel: 'Aug 2025' },
+  { fyIndex: 5, monthKey: '2025-09', monthLabel: 'September 2025', shortLabel: 'Sep 2025' },
+  { fyIndex: 6, monthKey: '2025-10', monthLabel: 'October 2025', shortLabel: 'Oct 2025' },
+  { fyIndex: 7, monthKey: '2025-11', monthLabel: 'November 2025', shortLabel: 'Nov 2025' },
+  { fyIndex: 8, monthKey: '2025-12', monthLabel: 'December 2025', shortLabel: 'Dec 2025' },
+  { fyIndex: 9, monthKey: '2026-01', monthLabel: 'January 2026', shortLabel: 'Jan 2026' },
+  { fyIndex: 10, monthKey: '2026-02', monthLabel: 'February 2026', shortLabel: 'Feb 2026' },
+  { fyIndex: 11, monthKey: '2026-03', monthLabel: 'March 2026', shortLabel: 'Mar 2026' },
+];
