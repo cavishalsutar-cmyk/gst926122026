@@ -629,6 +629,9 @@ function extractTrailingPdfNumbers(line: string, allowBlankDashes = false): numb
   let dashCount = 0;
   for (let i = tokens.length - 1; i >= 0; i--) {
     let tok = tokens[i].trim();
+    if (/^\(?(?:dr|cr)\.?\)?$/i.test(tok)) {
+      continue;
+    }
     const isParenNeg = /^\([\d,]+(?:\.\d+)?\)$/.test(tok);
     if (isParenNeg) {
       tok = `-${tok.slice(1, -1)}`;
@@ -698,9 +701,15 @@ function collectPdfRowWindow(
 }
 
 function pdfDiagnosticHint(pdfLines: string[]): string {
-  return pdfLines.length === 0
-    ? 'scanned/image-only PDF with 0 extractable text lines'
-    : `extracted ${pdfLines.length} PDF text lines but layout did not match standard GST/Tally tables`;
+  if (pdfLines.length === 0) {
+    return 'scanned/image-only PDF with 0 extractable text lines';
+  }
+  const preview = pdfLines
+    .filter((l) => l.trim().length > 0)
+    .slice(0, 4)
+    .join(' | ')
+    .slice(0, 180);
+  return `extracted ${pdfLines.length} PDF text lines but layout did not match standard GST/Tally tables (sample: "${preview}")`;
 }
 
 function extractPdfPeriodMonth(
@@ -2893,14 +2902,26 @@ function tryDeterministicTallyPdf(
   const label = registerType === 'sales' ? 'Sales Register PDF' : 'Purchase Register PDF';
   const gstinRegex = /\b\d{2}[A-Z]{5}\d{4}[A-Z][A-Z\d]Z[A-Z\d]\b/;
   const dateTokenRegex = /\b(?:\d{1,2}[-/.]\d{1,2}[-/.]\d{2,4}|\d{1,2}[-/\s](?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*[-/\s']?\d{2,4}|20\d{2}[-/]\d{2}[-/]\d{2})\b/i;
+  const summarySkipRegex = /\b(?:grand\s*total|sub\s*-?\s*total|monthly\s*total|opening\s*balance|closing\s*balance|carried\s*forward|brought\s*forward|\(cancelled\)|total\s+during\s+the\s+period)\b/;
+  const isPeriodRangeLine = (l: string) =>
+    /\b\d{1,2}[-/\s](?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec|[01]?\d)[-/\s]\d{2,4}\s+to\s+\d{1,2}[-/\s]/i.test(l) ||
+    /\bfor\s+the\s+period\b/i.test(l);
 
   let grossFirst = false;
-  for (const line of lines.slice(0, 35)) {
+  let hasDebitCreditHeader = false;
+  let hasClosingHeader = false;
+  for (const line of lines.slice(0, 40)) {
     const l = line.toLowerCase();
     const gIdx = l.search(/\b(?:gross\s*total|invoice\s*value|bill\s*amount)\b/);
     const tIdx = l.search(/\b(?:taxable|assessable|sales|purchase)\b/);
     if (gIdx >= 0 && tIdx >= 0 && gIdx < tIdx) {
       grossFirst = true;
+    }
+    if (/\bdebit\b/.test(l) && /\bcredit\b/.test(l)) {
+      hasDebitCreditHeader = true;
+    }
+    if (/\bclosing\b/.test(l)) {
+      hasClosingHeader = true;
     }
   }
 
@@ -2908,13 +2929,11 @@ function tryDeterministicTallyPdf(
   const items: ExtractedInvoiceRow[] = [];
   let rowCount = 0;
 
+  // Pass 1: Horizontal Columnar Voucher Rows (Date/GSTIN + >= 3 numeric columns)
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
     const lower = line.toLowerCase();
-    if (
-      /\b(?:grand\s*total|sub\s*-?\s*total|monthly\s*total|opening\s*balance|closing\s*balance|carried\s*forward|brought\s*forward|\(cancelled\))\b/.test(lower) ||
-      /^total\b/.test(lower)
-    ) {
+    if (isPeriodRangeLine(line) || summarySkipRegex.test(lower) || /^total\b/.test(lower)) {
       continue;
     }
 
@@ -2944,6 +2963,7 @@ function tryDeterministicTallyPdf(
       partyName: win.text
         .replace(dateTokenRegex, '')
         .replace(gstinRegex, '')
+        .replace(/\b(?:dr|cr)\b/gi, '')
         .replace(/[\d,.-]+(?:\s+[\d,.-]+)*$/, '')
         .replace(/\s+/g, ' ')
         .trim()
@@ -2959,18 +2979,171 @@ function tryDeterministicTallyPdf(
     i = win.endIdx;
   }
 
+  // Pass 2a: Tally Detailed Vertical Voucher Breakup (Alt+F5 style: Date header row + Sales/CGST/SGST/IGST sub-rows)
+  if (rowCount === 0) {
+    let curMonth: string | null = null;
+    let curDate = '';
+    let curParty = '';
+    let curGstin = '';
+    let curIsCredit = false;
+    let curGross = 0;
+    let vchTaxable = 0;
+    let vchIgst = 0;
+    let vchCgst = 0;
+    let vchSgst = 0;
+    let hasDetailLedgerLines = false;
+
+    const simpleVoucherTotals = new Map<string, TaxBreakdown>();
+    const simpleVoucherItems: ExtractedInvoiceRow[] = [];
+    let simpleVoucherCount = 0;
+
+    const flushVerticalVoucher = () => {
+      if (!curMonth) return;
+      const taxSum = round2(vchIgst + vchCgst + vchSgst);
+      if (hasDetailLedgerLines && (vchTaxable !== 0 || taxSum !== 0)) {
+        const effectiveTaxable =
+          vchTaxable === 0 && curGross > taxSum ? round2(curGross - taxSum) : round2(vchTaxable);
+        const val = {
+          taxableValue: curIsCredit && effectiveTaxable > 0 ? -effectiveTaxable : effectiveTaxable,
+          igst: curIsCredit && vchIgst > 0 ? -vchIgst : round2(vchIgst),
+          cgst: curIsCredit && vchCgst > 0 ? -vchCgst : round2(vchCgst),
+          sgst: curIsCredit && vchSgst > 0 ? -vchSgst : round2(vchSgst),
+        };
+        totalsByMonth.set(curMonth, addBreakdowns(totalsByMonth.get(curMonth) ?? emptyBreakdown(), val));
+        items.push({
+          monthKey: curMonth,
+          docNo: '',
+          date: curDate,
+          partyName: curParty,
+          gstin: curGstin,
+          isCreditNote: curIsCredit || val.taxableValue < 0,
+          ...val,
+        });
+        rowCount++;
+      } else if (curGross !== 0) {
+        const signedAmt = curIsCredit && curGross > 0 ? -round2(curGross) : round2(curGross);
+        const sVal = { taxableValue: signedAmt, igst: 0, cgst: 0, sgst: 0 };
+        simpleVoucherTotals.set(
+          curMonth,
+          addBreakdowns(simpleVoucherTotals.get(curMonth) ?? emptyBreakdown(), sVal),
+        );
+        simpleVoucherItems.push({
+          monthKey: curMonth,
+          docNo: '',
+          date: curDate,
+          partyName: curParty,
+          gstin: curGstin,
+          isCreditNote: curIsCredit || signedAmt < 0,
+          ...sVal,
+        });
+        simpleVoucherCount++;
+      }
+    };
+
+    for (const line of lines) {
+      const lower = line.toLowerCase();
+      if (isPeriodRangeLine(line) || summarySkipRegex.test(lower) || /^total\b/.test(lower)) {
+        continue;
+      }
+      const dMatch = line.match(dateTokenRegex);
+      if (dMatch) {
+        flushVerticalVoucher();
+        const mkRaw = normalizeMonthKey(dMatch[0], fyHint);
+        curMonth = mkRaw ? adjustIndianFyMonthKey(mkRaw, { fileName }) : null;
+        curDate = dMatch[0];
+        const gMatch = line.match(gstinRegex);
+        curGstin = gMatch ? gMatch[0] : '';
+        curIsCredit = lower.includes('credit note') || lower.includes('debit note');
+        curParty = line
+          .replace(dateTokenRegex, '')
+          .replace(gstinRegex, '')
+          .replace(/\b(?:dr|cr)\b/gi, '')
+          .replace(/[\d,.-]+(?:\s+[\d,.-]+)*$/, '')
+          .replace(/\s+/g, ' ')
+          .trim()
+          .slice(0, 60);
+        const dNums = extractTrailingPdfNumbers(line);
+        curGross = dNums.length >= 2 && hasDebitCreditHeader
+          ? (registerType === 'sales' ? dNums[1] || dNums[0] : dNums[0] || dNums[1])
+          : dNums[0] ?? 0;
+        vchTaxable = 0;
+        vchIgst = 0;
+        vchCgst = 0;
+        vchSgst = 0;
+        hasDetailLedgerLines = false;
+        continue;
+      }
+
+      if (!curMonth) continue;
+      const lNums = extractTrailingPdfNumbers(line);
+      if (lNums.length === 0) continue;
+      const amt = lNums[0];
+      if (amt === 0) continue;
+
+      const labelOnly = line
+        .replace(/\b(?:dr|cr)\b/gi, '')
+        .replace(/[\d,.-]+(?:\s+[\d,.-]+)*$/, '')
+        .trim();
+      const lKind = classifyTallyColumn(labelOnly, registerType);
+      const lLower = labelOnly.toLowerCase();
+
+      if (lKind === 'igst' || /\bigst\b/.test(lLower) || lLower.includes('integrated')) {
+        vchIgst += amt;
+        hasDetailLedgerLines = true;
+      } else if (lKind === 'cgst' || /\bcgst\b/.test(lLower) || lLower.includes('central tax')) {
+        vchCgst += amt;
+        hasDetailLedgerLines = true;
+      } else if (lKind === 'sgst' || /\b(?:sgst|utgst)\b/.test(lLower) || lLower.includes('state tax')) {
+        vchSgst += amt;
+        hasDetailLedgerLines = true;
+      } else if (
+        lKind === 'explicit_taxable' ||
+        lKind === 'register_taxable' ||
+        (registerType === 'sales' ? /\bsales?\b/.test(lLower) : /\bpurchases?\b/.test(lLower))
+      ) {
+        vchTaxable += amt;
+        hasDetailLedgerLines = true;
+      }
+    }
+    flushVerticalVoucher();
+
+    // Pass 2b fallback: Non-detailed Voucher Register PDF (each voucher had only Date + Net/Gross total)
+    if (rowCount === 0 && simpleVoucherCount > 0) {
+      for (const [m, val] of simpleVoucherTotals.entries()) {
+        totalsByMonth.set(m, val);
+      }
+      items.push(...simpleVoucherItems);
+      rowCount = simpleVoucherCount;
+    }
+  }
+
+  // Pass 3: Tally Monthly Summary PDF (rows for April..March, 1..5 numeric columns)
   if (rowCount === 0) {
     for (const line of lines) {
       const lower = line.toLowerCase();
-      if (/\b(?:total|grand|opening|closing|generation)\b/.test(lower)) continue;
-      const mMatch = line.match(/^(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)(?:\s*[-/]?\s*\d{2,4})?\b/i);
+      if (summarySkipRegex.test(lower) || /\b(?:generation|for the period)\b/.test(lower) || /^total\b/.test(lower)) continue;
+      const mMatch = line.match(/^(?:\d+\s+)?(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)(?:\s*[-/]?\s*\d{2,4})?\b/i);
       if (!mMatch) continue;
       const nums = extractTrailingPdfNumbers(line);
-      if (nums.length < 3) continue;
-      const mkRaw = normalizeMonthKey(mMatch[0], fyHint);
+      if (nums.length === 0) continue;
+      const mkRaw = normalizeMonthKey(mMatch[1] + (mMatch[0].match(/[-/]?\s*\d{2,4}$/)?.[0] || ''), fyHint);
       if (!mkRaw) continue;
       const mk = adjustIndianFyMonthKey(mkRaw, { fileName });
-      const val = pickTallyPdfBreakdown(nums, { grossFirst });
+
+      let val: TaxBreakdown;
+      if (nums.length >= 3 && !(hasDebitCreditHeader && nums.length === 3)) {
+        val = pickTallyPdfBreakdown(nums, { grossFirst });
+      } else if (hasDebitCreditHeader && nums.length >= 2) {
+        const idx = nums.length === 3 && hasClosingHeader
+          ? (registerType === 'sales' ? 1 : 0)
+          : nums.length === 2 && hasClosingHeader
+            ? 0
+            : (registerType === 'sales' ? 1 : 0);
+        val = { taxableValue: nums[idx] ?? nums[0], igst: 0, cgst: 0, sgst: 0 };
+      } else {
+        val = { taxableValue: nums[0], igst: 0, cgst: 0, sgst: 0 };
+      }
+
       if (val.taxableValue === 0 && val.igst === 0 && val.cgst === 0 && val.sgst === 0) continue;
       totalsByMonth.set(mk, addBreakdowns(totalsByMonth.get(mk) ?? emptyBreakdown(), val));
       rowCount++;
