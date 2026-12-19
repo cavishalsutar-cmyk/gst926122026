@@ -986,7 +986,7 @@ export default function App() {
                   Optional Gemini API Key (Scanned PDF Fallback)
                 </h2>
                 <p className="text-xs text-slate-500 mt-1">
-                  Excel (.xlsx/.xls), CSV, and standard text-based GSTR-3B / GSTR-1 PDFs run 100% offline with no API key. A Gemini API key is only needed for scanned/image-only PDFs or unrecognized layouts.
+                  Excel (.xlsx/.xls), CSV, and standard text-based PDFs (GSTR-3B, GSTR-1, GSTR-2B, Tally Sales/Purchase, Table 8A, and GSTR-9 System) run 100% offline with no API key. A Gemini API key is only needed for scanned/image-only PDFs or unrecognized custom layouts.
                 </p>
               </div>
               <button

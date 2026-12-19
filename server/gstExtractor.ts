@@ -451,11 +451,13 @@ export function getMonthMeta(monthKey: string): { monthLabel: string; fyIndex: n
   return { monthLabel: label, fyIndex: fyIndex >= 0 && fyIndex < 12 ? fyIndex : -1 };
 }
 
-function getGeminiClient(): GoogleGenAI {
+function getGeminiClient(contextLabel?: string, offlineHint?: string): GoogleGenAI {
   const apiKey = process.env.GEMINI_API_KEY;
   if (!apiKey) {
+    const target = contextLabel ? ` for ${contextLabel}` : '';
+    const detail = offlineHint ? ` (${offlineHint})` : '';
     throw new GeminiApiError(
-      'GEMINI_API_KEY is not configured. Excel, CSV, and standard text-based GST PDFs work offline without a key; an API key is only needed for scanned/image PDFs or unrecognized custom layouts.',
+      `Offline mode active (no API key required for standard GST Excel/CSV & text PDFs). Could not auto-parse${target}${detail}. Please ensure the file is a standard text-based GST Portal / Tally PDF or Excel/CSV export (or add a Gemini API key only for scanned/image PDFs).`,
       400,
     );
   }
@@ -507,8 +509,9 @@ async function callGeminiStructuredJson(
   input: any,
   schema: Record<string, any>,
   contextLabel: string,
+  offlineHint?: string,
 ): Promise<Record<string, any>> {
-  const ai = getGeminiClient();
+  const ai = getGeminiClient(contextLabel, offlineHint);
   const modelsToTry = ['gemini-4-hydrogen', 'gemini-3.5-flash-lite'];
   let lastStatus = 500;
   let lastMessage = 'Failed to parse document with Gemini.';
@@ -594,7 +597,7 @@ async function extractPdfTextLines(buffer: Buffer): Promise<string[]> {
         if (!rawItem.str || !rawItem.str.trim() || !Array.isArray(rawItem.transform)) continue;
         const x = rawItem.transform[4] ?? 0;
         const y = rawItem.transform[5] ?? 0;
-        let row = rows.find((r) => Math.abs(r.y - y) <= 2.5);
+        let row = rows.find((r) => Math.abs(r.y - y) <= 3.5);
         if (!row) {
           row = { y, items: [] };
           rows.push(row);
@@ -614,7 +617,7 @@ async function extractPdfTextLines(buffer: Buffer): Promise<string[]> {
   }
 }
 
-function extractTrailingPdfNumbers(line: string): number[] {
+function extractTrailingPdfNumbers(line: string, allowBlankDashes = false): number[] {
   const tokens = line
     .replace(/\|/g, ' ')
     .replace(/(?:rs\.?|inr|₹)/gi, ' ')
@@ -623,19 +626,81 @@ function extractTrailingPdfNumbers(line: string): number[] {
     .filter(Boolean);
 
   const nums: number[] = [];
+  let dashCount = 0;
   for (let i = tokens.length - 1; i >= 0; i--) {
-    const tok = tokens[i].trim();
+    let tok = tokens[i].trim();
+    const isParenNeg = /^\([\d,]+(?:\.\d+)?\)$/.test(tok);
+    if (isParenNeg) {
+      tok = `-${tok.slice(1, -1)}`;
+    }
     if (/^-?\d{1,3}(?:,\d{2,3})*(?:\.\d+)?$/.test(tok) || /^-?\d+(?:\.\d+)?$/.test(tok)) {
       nums.unshift(round2(tok));
       continue;
     }
-    if ((tok === '-' || tok === '--' || /^nil$/i.test(tok)) && nums.length > 0) {
-      nums.unshift(0);
+    if (tok === '-' || tok === '--' || tok === '—' || /^nil$/i.test(tok) || /^n\/?a$/i.test(tok)) {
+      if (nums.length > 0) {
+        nums.unshift(0);
+        continue;
+      }
+      if (allowBlankDashes) {
+        dashCount++;
+        continue;
+      }
       continue;
     }
     if (nums.length > 0) break;
+    if (allowBlankDashes && dashCount >= 3) break;
+    if (dashCount > 0 && dashCount < 3) dashCount = 0;
+  }
+  if (nums.length === 0 && allowBlankDashes && dashCount >= 3) {
+    return new Array(Math.min(dashCount, 5)).fill(0);
   }
   return nums;
+}
+
+/**
+ * Joins wrapped GST/Tally PDF label lines across up to maxLookahead lines when numbers
+ * appear on a subsequent line, stopping early if a new row marker starts.
+ */
+function collectPdfRowWindow(
+  lines: string[],
+  startIdx: number,
+  options?: {
+    maxLookahead?: number;
+    stopPattern?: RegExp;
+    minNumbers?: number;
+    allowBlankDashes?: boolean;
+  },
+): { text: string; nums: number[]; endIdx: number } {
+  const maxLookahead = options?.maxLookahead ?? 3;
+  const minNumbers = options?.minNumbers ?? 3;
+  const allowBlankDashes = options?.allowBlankDashes ?? false;
+
+  const firstNums = extractTrailingPdfNumbers(lines[startIdx] || '', allowBlankDashes);
+  if (firstNums.length >= minNumbers) {
+    return { text: lines[startIdx] || '', nums: firstNums, endIdx: startIdx };
+  }
+
+  let combined = lines[startIdx] || '';
+  for (let offset = 1; offset <= maxLookahead && startIdx + offset < lines.length; offset++) {
+    const candidate = lines[startIdx + offset] || '';
+    if (options?.stopPattern && options.stopPattern.test(candidate.trim())) {
+      break;
+    }
+    combined = `${combined} ${candidate}`.replace(/\s+/g, ' ').trim();
+    const cNums = extractTrailingPdfNumbers(candidate, allowBlankDashes);
+    if (cNums.length >= minNumbers) {
+      return { text: combined, nums: cNums, endIdx: startIdx + offset };
+    }
+  }
+
+  return { text: combined, nums: firstNums, endIdx: startIdx };
+}
+
+function pdfDiagnosticHint(pdfLines: string[]): string {
+  return pdfLines.length === 0
+    ? 'scanned/image-only PDF with 0 extractable text lines'
+    : `extracted ${pdfLines.length} PDF text lines but layout did not match standard GST/Tally tables`;
 }
 
 function extractPdfPeriodMonth(
@@ -643,18 +708,26 @@ function extractPdfPeriodMonth(
   fallbackMonthKey?: string,
   fileName?: string,
 ): string {
-  const topRows = lines.slice(0, 35).map((l) => {
+  const topRows = lines.slice(0, 45).map((l) => {
     const parts = l.split(/\s{2,}|\||:/).map((p) => p.trim()).filter(Boolean);
     return parts.length > 0 ? parts : [l];
   });
-  const periodRes = extractPeriodFromRows(topRows, 35, undefined, fileName);
+  const periodRes = extractPeriodFromRows(topRows, 45, undefined, fileName);
   if (periodRes.monthKey) return periodRes.monthKey;
 
-  const fullTop = lines.slice(0, 35).join(' ');
+  const fullTop = lines.slice(0, 45).join(' ');
   const fyHint = parseFinancialYear(fullTop) ?? DEFAULT_FY_2025_26;
-  for (const line of lines.slice(0, 35)) {
+  for (const line of lines.slice(0, 45)) {
+    const lower = line.toLowerCase();
+    if (lower.includes('generation') || lower.includes('generated') || lower.includes('filing date')) {
+      continue;
+    }
     const mm = normalizeMonthKey(line, fyHint);
     if (mm) return adjustIndianFyMonthKey(mm, { financialYear: `${fyHint.startYear}-${fyHint.endYear}`, fileName, fallbackMonthKey });
+    const periodNum = line.match(/(?:tax\s*period|return\s*period|period|month)\s*[:\-]?\s*(0?[1-9]|1[0-2])\b/i);
+    if (periodNum) {
+      return resolveMonthWithFy(Number(periodNum[1]), fyHint);
+    }
   }
   return extractMonthFromFileName(fileName, fyHint) || fallbackMonthKey || '2025-04';
 }
@@ -926,80 +999,90 @@ function tryDeterministicGstr3bPdf(
   let table31d: TaxBreakdown | null = null;
   let table4a3: TaxBreakdown | null = null;
   let table4a5: TaxBreakdown | null = null;
+  const gstr3bStop = /^(?:3\.\d|4\s*\(?[a-d]\)?|5\s*\.\d|\([a-e]\)|\(\d\))/i;
 
   for (let i = 0; i < lines.length; i++) {
-    const line = lines[i];
-    const nextLine = i + 1 < lines.length ? lines[i + 1] : '';
-    const curNums = extractTrailingPdfNumbers(line);
-    const nextNums = extractTrailingPdfNumbers(nextLine);
-
-    const combinedText = curNums.length >= 3 ? line : `${line} ${nextLine}`.trim();
-    const rowNums = curNums.length >= 3 ? curNums : nextNums;
-    const lower = combinedText.toLowerCase();
-    const compact = lower.replace(/\s+/g, '');
+    const win4 = collectPdfRowWindow(lines, i, {
+      maxLookahead: 3,
+      stopPattern: gstr3bStop,
+      minNumbers: 4,
+      allowBlankDashes: true,
+    });
+    const lower4 = win4.text.toLowerCase();
+    const compact4 = lower4.replace(/\s+/g, '');
 
     if (
       !table31a &&
-      rowNums.length >= 4 &&
-      (compact.includes('3.1(a)') ||
-        lower.includes('outward taxable supplies (other') ||
-        (lower.includes('(a)') && lower.includes('outward taxable supplies')))
+      win4.nums.length >= 4 &&
+      (compact4.includes('3.1(a)') ||
+        lower4.includes('outward taxable supplies (other') ||
+        (lower4.includes('(a)') && lower4.includes('outward taxable supplies')))
     ) {
       table31a = {
-        taxableValue: rowNums[0],
-        igst: rowNums[1],
-        cgst: rowNums[2],
-        sgst: rowNums[3],
+        taxableValue: win4.nums[0],
+        igst: win4.nums[1],
+        cgst: win4.nums[2],
+        sgst: win4.nums[3],
       };
-      if (curNums.length < 3) i++;
+      i = win4.endIdx;
       continue;
     }
 
     if (
       !table31d &&
-      rowNums.length >= 4 &&
-      (compact.includes('3.1(d)') ||
-        lower.includes('inward supplies (liable to reverse charge)') ||
-        (lower.includes('(d)') && (lower.includes('reverse charge') || lower.includes('rcm'))))
+      win4.nums.length >= 4 &&
+      !lower4.includes('(3)') &&
+      (compact4.includes('3.1(d)') ||
+        lower4.includes('inward supplies (liable to reverse charge)') ||
+        (lower4.includes('(d)') && (lower4.includes('reverse charge') || lower4.includes('rcm'))))
     ) {
       table31d = {
-        taxableValue: rowNums[0],
-        igst: rowNums[1],
-        cgst: rowNums[2],
-        sgst: rowNums[3],
+        taxableValue: win4.nums[0],
+        igst: win4.nums[1],
+        cgst: win4.nums[2],
+        sgst: win4.nums[3],
       };
-      if (curNums.length < 3) i++;
+      i = win4.endIdx;
       continue;
     }
 
+    const win3 = collectPdfRowWindow(lines, i, {
+      maxLookahead: 3,
+      stopPattern: gstr3bStop,
+      minNumbers: 3,
+      allowBlankDashes: true,
+    });
+    const lower3 = win3.text.toLowerCase();
+    const compact3 = lower3.replace(/\s+/g, '');
+
     if (
       !table4a3 &&
-      rowNums.length >= 3 &&
-      (compact.includes('4(a)(3)') ||
-        (lower.includes('(3)') && (lower.includes('reverse charge') || lower.includes('rcm'))))
+      win3.nums.length >= 3 &&
+      (compact3.includes('4(a)(3)') ||
+        (lower3.includes('(3)') && (lower3.includes('reverse charge') || lower3.includes('rcm') || lower3.includes('other than 1'))))
     ) {
       table4a3 = {
         taxableValue: 0,
-        igst: rowNums[0],
-        cgst: rowNums[1],
-        sgst: rowNums[2],
+        igst: win3.nums[0],
+        cgst: win3.nums[1],
+        sgst: win3.nums[2],
       };
-      if (curNums.length < 3) i++;
+      i = win3.endIdx;
       continue;
     }
 
     if (
       !table4a5 &&
-      rowNums.length >= 3 &&
-      (compact.includes('4(a)(5)') || lower.includes('all other itc'))
+      win3.nums.length >= 3 &&
+      (compact3.includes('4(a)(5)') || lower3.includes('all other itc'))
     ) {
       table4a5 = {
         taxableValue: 0,
-        igst: rowNums[0],
-        cgst: rowNums[1],
-        sgst: rowNums[2],
+        igst: win3.nums[0],
+        cgst: win3.nums[1],
+        sgst: win3.nums[2],
       };
-      if (curNums.length < 3) i++;
+      i = win3.endIdx;
       continue;
     }
   }
@@ -1038,6 +1121,7 @@ export async function extractGstr3bFile(
       `${GSTR3B_PROMPT}\n\nFilename: "${fileName}"\nSpreadsheet / CSV content:\n${csvText}`,
       GSTR3B_SCHEMA,
       `GSTR-3B "${fileName}"`,
+      'spreadsheet missing standard Table 3.1 / Table 4 labels',
     );
     return normalizeGstr3bParsed(parsed, fallbackMonthKey, fileName);
   }
@@ -1053,6 +1137,7 @@ export async function extractGstr3bFile(
     ],
     GSTR3B_SCHEMA,
     `GSTR-3B PDF "${fileName}"`,
+    pdfDiagnosticHint(pdfLines),
   );
   return normalizeGstr3bParsed(parsed, fallbackMonthKey, fileName);
 }
@@ -1291,6 +1376,72 @@ function tryDeterministicGstr1Spreadsheet(
     }
   }
 
+  // Fallback for official GST Portal GSTR-1 multi-tab Excel workbooks (b2b, b2cl, b2cs, exp, cdnr, cdnur, at, atadj)
+  if (byMonth.size === 0) {
+    const gstr1OutwardTabs = /^(?:b2b|b2ba|b2cl|b2cla|b2cs|b2csa|exp|expa|cdnr|cdnra|cdnur|cdnura|at|atadj)$/i;
+    for (const sheetName of workbook.SheetNames) {
+      const cleanTab = sheetName.trim().toLowerCase().split(/[\s_-]/)[0];
+      if (!gstr1OutwardTabs.test(cleanTab) && !gstr1OutwardTabs.test(sheetName.trim().toLowerCase())) {
+        continue;
+      }
+      const rows = XLSX.utils.sheet_to_json<unknown[]>(workbook.Sheets[sheetName], {
+        header: 1,
+        raw: true,
+        defval: '',
+      });
+      if (rows.length <= 1) continue;
+      const { headerRowIdx, taxableCol, igstCol, cgstCol, sgstCol, periodCol } = findGstr2bHeaderAndCols(rows);
+      if (taxableCol === -1 && igstCol === -1 && cgstCol === -1 && sgstCol === -1) continue;
+
+      const sheetPeriod = extractPeriodFromRows(rows, Math.max(1, headerRowIdx + 1), sheetName, fileName);
+      const activeFy = sheetPeriod.fy ?? workbookFy ?? DEFAULT_FY_2025_26;
+      const defaultMonth =
+        sheetPeriod.monthKey || workbookMonth || extractMonthFromFileName(fileName, activeFy) || fallbackMonthKey || '2025-04';
+
+      let noteTypeCol = -1;
+      const hdr = rows[Math.max(0, headerRowIdx)] || [];
+      hdr.forEach((cell, idx) => {
+        const c = normalizeHeaderCell(cell);
+        if (noteTypeCol === -1 && (c.includes('note type') || c.includes('document type'))) noteTypeCol = idx;
+      });
+
+      const isCreditTab = cleanTab === 'cdnr' || cleanTab === 'cdnra' || cleanTab === 'cdnur' || cleanTab === 'cdnura';
+      const isAdjTab = cleanTab === 'atadj';
+
+      for (let r = Math.max(1, headerRowIdx + 1); r < rows.length; r++) {
+        const row = rows[r] || [];
+        if (row.every((v) => v === '' || v === null || v === undefined)) continue;
+        if (isTotalOrColumnNumberRow(row)) continue;
+
+        const taxable = taxableCol >= 0 ? parseNumeric(row[taxableCol]) : 0;
+        const igst = igstCol >= 0 ? parseNumeric(row[igstCol]) : 0;
+        const cgst = cgstCol >= 0 ? parseNumeric(row[cgstCol]) : 0;
+        const sgst = sgstCol >= 0 ? parseNumeric(row[sgstCol]) : 0;
+        if (taxable === 0 && igst === 0 && cgst === 0 && sgst === 0) continue;
+
+        const noteType = noteTypeCol >= 0 ? normalizeHeaderCell(row[noteTypeCol]) : '';
+        const isDebitNote = noteType === 'd' || noteType === 'dn' || noteType.includes('debit');
+        const sign = (isCreditTab && !isDebitNote) || isAdjTab ? -1 : 1;
+
+        let mk = defaultMonth;
+        if (periodCol >= 0 && row[periodCol]) {
+          const m = normalizeMonthKey(row[periodCol], activeFy);
+          if (m) mk = adjustIndianFyMonthKey(m, { fileName, fallbackMonthKey });
+        }
+
+        byMonth.set(
+          mk,
+          addBreakdowns(byMonth.get(mk) ?? emptyBreakdown(), {
+            taxableValue: sign * taxable,
+            igst: sign * igst,
+            cgst: sign * cgst,
+            sgst: sign * sgst,
+          }),
+        );
+      }
+    }
+  }
+
   if (byMonth.size === 0) return null;
 
   return Array.from(byMonth.entries())
@@ -1302,6 +1453,28 @@ function tryDeterministicGstr1Spreadsheet(
     }));
 }
 
+function pickGstr1RowNumbers(nums: number[], hasInvoiceValueCol: boolean): TaxBreakdown {
+  // GST Portal section Total rows typically appear as:
+  // 7 nums: [records, totalInvoiceVal, taxableVal, igst, cgst, sgst, cess]
+  // 6 nums: [totalInvoiceVal, taxableVal, igst, cgst, sgst, cess] OR [records, taxableVal, igst, cgst, sgst, cess]
+  // 5 nums: [taxableVal, igst, cgst, sgst, cess] OR [totalInvoiceVal, taxableVal, igst, cgst, sgst]
+  // 4 nums: [taxableVal, igst, cgst, sgst]
+  if (nums.length >= 7) {
+    return { taxableValue: nums[2], igst: nums[3], cgst: nums[4], sgst: nums[5] };
+  }
+  if (nums.length === 6) {
+    const startIdx = hasInvoiceValueCol || nums[0] > nums[1] + nums[2] + nums[3] + nums[4] - 5 || nums[0] <= 5000 ? 1 : 0;
+    return { taxableValue: nums[startIdx], igst: nums[startIdx + 1], cgst: nums[startIdx + 2], sgst: nums[startIdx + 3] };
+  }
+  if (nums.length === 5) {
+    if (hasInvoiceValueCol && Math.abs(nums[0] - (nums[1] + nums[2] + nums[3] + nums[4])) <= Math.max(5, nums[1] * 0.02)) {
+      return { taxableValue: nums[1], igst: nums[2], cgst: nums[3], sgst: nums[4] };
+    }
+    return { taxableValue: nums[0], igst: nums[1], cgst: nums[2], sgst: nums[3] };
+  }
+  return { taxableValue: nums[0], igst: nums[1], cgst: nums[2], sgst: nums[3] };
+}
+
 function tryDeterministicGstr1Pdf(
   lines: string[],
   fallbackMonthKey?: string,
@@ -1310,45 +1483,127 @@ function tryDeterministicGstr1Pdf(
   if (lines.length === 0) return null;
 
   const resolvedMonth = extractPdfPeriodMonth(lines, fallbackMonthKey, fileName);
-  let foundTotal: TaxBreakdown | null = null;
+  const fyHint = parseFinancialYear(lines.slice(0, 45).join(' ')) ?? DEFAULT_FY_2025_26;
+  let foundExplicitTotal: TaxBreakdown | null = null;
 
+  // Pass 1: Look for explicit "Total Liability (Outward supplies other than Reverse charge)"
   for (let i = 0; i < lines.length; i++) {
-    const line = lines[i];
-    const nextLine = i + 1 < lines.length ? lines[i + 1] : '';
-    const curNums = extractTrailingPdfNumbers(line);
-    const nextNums = extractTrailingPdfNumbers(nextLine);
-
-    const combinedText = curNums.length >= 4 ? line : `${line} ${nextLine}`.trim();
-    const rowNums = curNums.length >= 4 ? curNums : nextNums;
-    const lower = combinedText.toLowerCase();
+    const win = collectPdfRowWindow(lines, i, {
+      maxLookahead: 3,
+      stopPattern: /^(?:total liability|table\s|\d+[a-c]?\s*-)/i,
+      minNumbers: 4,
+      allowBlankDashes: true,
+    });
+    if (win.nums.length < 4) continue;
+    const lower = win.text.toLowerCase();
 
     const isOutwardTotal =
-      ((lower.includes('total liability') &&
+      (lower.includes('total liability') &&
         !lower.includes('inward') &&
         !(lower.includes('reverse charge') && !lower.includes('other than reverse charge'))) ||
-        lower.includes('outward supplies other than reverse charge')) &&
-      rowNums.length >= 4;
+      lower.includes('outward supplies other than reverse charge');
 
     if (isOutwardTotal) {
-      const val: TaxBreakdown = {
-        taxableValue: rowNums[0],
-        igst: rowNums[1],
-        cgst: rowNums[2],
-        sgst: rowNums[3],
-      };
-      foundTotal = foundTotal ? addBreakdowns(foundTotal, val) : val;
-      if (curNums.length < 4) i++;
+      const val = pickGstr1RowNumbers(win.nums, lower.includes('invoice value'));
+      foundExplicitTotal = foundExplicitTotal ? addBreakdowns(foundExplicitTotal, val) : val;
+      i = win.endIdx;
     }
   }
 
-  if (!foundTotal) return null;
-  return [
-    {
-      monthKey: resolvedMonth,
-      periodLabel: getMonthMeta(resolvedMonth).monthLabel,
-      totalLiabilityOutward: foundTotal,
-    },
-  ];
+  if (foundExplicitTotal) {
+    return [
+      {
+        monthKey: resolvedMonth,
+        periodLabel: getMonthMeta(resolvedMonth).monthLabel,
+        totalLiabilityOutward: foundExplicitTotal,
+      },
+    ];
+  }
+
+  // Pass 2: Official GST Portal section-by-section GSTR-1 PDF (Tables 4A/4B/6B/6C, 5A, 6A, 7, 9B, 11A, 11B)
+  let currentSection: 'add' | 'cdnr' | 'adv_adj' | 'ignore' | null = null;
+  let currentHasInvoiceValCol = false;
+  let sectionTotal = emptyBreakdown();
+  let sectionHits = 0;
+
+  for (let i = 0; i < lines.length; i++) {
+    const lower = lines[i].toLowerCase().trim();
+    if (!lower) continue;
+
+    if (lower.includes('invoice value') || lower.includes('total value')) {
+      currentHasInvoiceValCol = true;
+    }
+
+    if (/^(?:4a|4b|4c|6b|6c|5a|5b|6a|7a?|11a)\b/.test(lower) || lower.includes('taxable outward supplies made to registered') || lower.includes('taxable outward inter-state supplies') || lower.includes('taxable supplies (net of debit notes') || lower.includes('exports (with/without payment')) {
+      currentSection = 'add';
+      currentHasInvoiceValCol = lower.includes('invoice value');
+    } else if (/^(?:9a|9b|9c)\b/.test(lower) || lower.includes('credit / debit notes') || lower.includes('credit/debit notes')) {
+      currentSection = lower.includes('9b') || lower.includes('credit') ? 'cdnr' : 'add';
+      currentHasInvoiceValCol = false;
+    } else if (/^11b\b/.test(lower) || lower.includes('adjustment of advances')) {
+      currentSection = 'adv_adj';
+    } else if (/^(?:8|12|13)\b/.test(lower) || lower.includes('nil rated') || lower.includes('hsn-wise summary') || lower.includes('documents issued')) {
+      currentSection = 'ignore';
+    }
+
+    if (currentSection && currentSection !== 'ignore' && (/^total\b/i.test(lower) || lower.includes('sub-total') || lower.includes('total taxable'))) {
+      const nums = extractTrailingPdfNumbers(lines[i]);
+      if (nums.length >= 4) {
+        const val = pickGstr1RowNumbers(nums, currentHasInvoiceValCol);
+        const sign = currentSection === 'adv_adj' ? -1 : 1;
+        // Note: on GST Portal Summary PDFs, negative credit notes already carry '-'; positive CDNR summary rows subtract
+        const effectiveSign =
+          currentSection === 'cdnr' && val.taxableValue > 0 && (val.igst >= 0 && val.cgst >= 0 && val.sgst >= 0) ? -1 : sign;
+        sectionTotal = addBreakdowns(sectionTotal, {
+          taxableValue: effectiveSign * val.taxableValue,
+          igst: effectiveSign * val.igst,
+          cgst: effectiveSign * val.cgst,
+          sgst: effectiveSign * val.sgst,
+        });
+        sectionHits++;
+      }
+    }
+  }
+
+  if (sectionHits > 0) {
+    return [
+      {
+        monthKey: resolvedMonth,
+        periodLabel: getMonthMeta(resolvedMonth).monthLabel,
+        totalLiabilityOutward: sectionTotal,
+      },
+    ];
+  }
+
+  // Pass 3: Consolidated Multi-Month GSTR-1 Summary PDF table (lines starting with month names)
+  const monthlyEntries = new Map<string, TaxBreakdown>();
+  for (const line of lines) {
+    const lower = line.toLowerCase();
+    if (lower.includes('total') || lower.includes('generation') || lower.includes('filing')) continue;
+    const mMatch = line.match(/^(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)(?:\s*[-/]?\s*\d{2,4})?\b/i);
+    if (!mMatch) continue;
+    const nums = extractTrailingPdfNumbers(line);
+    if (nums.length >= 4) {
+      const mkRaw = normalizeMonthKey(mMatch[0], fyHint);
+      if (mkRaw) {
+        const mk = adjustIndianFyMonthKey(mkRaw, { fileName, fallbackMonthKey });
+        const val = pickGstr1RowNumbers(nums, false);
+        monthlyEntries.set(mk, addBreakdowns(monthlyEntries.get(mk) ?? emptyBreakdown(), val));
+      }
+    }
+  }
+
+  if (monthlyEntries.size > 0) {
+    return Array.from(monthlyEntries.entries())
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([monthKey, totalLiabilityOutward]) => ({
+        monthKey,
+        periodLabel: getMonthMeta(monthKey).monthLabel,
+        totalLiabilityOutward,
+      }));
+  }
+
+  return null;
 }
 
 export async function extractGstr1File(
@@ -1369,6 +1624,7 @@ export async function extractGstr1File(
       `${GSTR1_PROMPT}\n\nFilename: "${fileName}"\nSpreadsheet / CSV content:\n${csvText}`,
       GSTR1_SCHEMA,
       `GSTR-1 "${fileName}"`,
+      'spreadsheet missing standard GSTR-1 Total Liability / section tabs',
     );
     return normalizeGstr1Entries(parsed, fallbackMonthKey, fileName);
   }
@@ -1384,6 +1640,7 @@ export async function extractGstr1File(
     ],
     GSTR1_SCHEMA,
     `GSTR-1 PDF "${fileName}"`,
+    pdfDiagnosticHint(pdfLines),
   );
   return normalizeGstr1Entries(parsed, fallbackMonthKey, fileName);
 }
@@ -1761,6 +2018,180 @@ export interface Gstr2bExtraction {
   cdnrItems?: ExtractedInvoiceRow[];
 }
 
+function tryDeterministicGstr2bPdf(
+  lines: string[],
+  fallbackMonthKey?: string,
+  fileName?: string,
+): Gstr2bExtraction | null {
+  if (lines.length === 0) return null;
+
+  const monthKey = extractPdfPeriodMonth(lines, fallbackMonthKey, fileName);
+  const gstinRegex = /\b\d{2}[A-Z]{5}\d{4}[A-Z][A-Z\d]Z[A-Z\d]\b/;
+
+  let parentAllOtherItc: TaxBreakdown | null = null;
+  let b2bChildSum = emptyBreakdown();
+  let b2bChildHits = 0;
+  let cdnrSum = emptyBreakdown();
+  let cdnrHits = 0;
+  let headerHasTaxable = false;
+  let headerHasOnlyTax = false;
+  let inReversalOrCdnr = false;
+  let inOtherNegligible = false;
+
+  const extract2bNums = (nums: number[]): TaxBreakdown => {
+    if (nums.length >= 5) {
+      return { taxableValue: nums[0], igst: nums[1], cgst: nums[2], sgst: nums[3] };
+    }
+    if (nums.length === 4) {
+      if (headerHasOnlyTax && !headerHasTaxable) {
+        return { taxableValue: 0, igst: nums[0], cgst: nums[1], sgst: nums[2] };
+      }
+      // If last col is 0/small Cess compared to IGST/CGST/SGST and CGST ~= SGST, 4 nums is likely [IGST, CGST, SGST, Cess]
+      const looksLikeIgstCgstSgstCess =
+        !headerHasTaxable &&
+        nums[1] > 0 &&
+        Math.abs(nums[1] - nums[2]) <= Math.max(1, nums[1] * 0.02) &&
+        nums[3] <= Math.max(1, nums[0] * 0.1);
+      if (looksLikeIgstCgstSgstCess) {
+        return { taxableValue: 0, igst: nums[0], cgst: nums[1], sgst: nums[2] };
+      }
+      return { taxableValue: nums[0], igst: nums[1], cgst: nums[2], sgst: nums[3] };
+    }
+    return { taxableValue: 0, igst: nums[0], cgst: nums[1], sgst: nums[2] };
+  };
+
+  for (let i = 0; i < lines.length; i++) {
+    const win = collectPdfRowWindow(lines, i, {
+      maxLookahead: 3,
+      stopPattern: /^(?:\([ivx]+\)|part\s*[ab]|b2b\s*-|inward\s+supplies|all\s+other\s+itc)/i,
+      minNumbers: 3,
+      allowBlankDashes: true,
+    });
+    const lower = win.text.toLowerCase();
+
+    if (lower.includes('taxable') && (lower.includes('igst') || lower.includes('integrated'))) {
+      headerHasTaxable = true;
+      headerHasOnlyTax = false;
+    } else if ((lower.includes('integrated tax') || lower.includes('igst')) && !lower.includes('taxable')) {
+      headerHasOnlyTax = true;
+    }
+
+    if (lower.includes('itc not available') || lower.includes('part b') && lower.includes('not available')) {
+      inOtherNegligible = true;
+    } else if (lower.includes('itc available') || lower.includes('part a')) {
+      inOtherNegligible = false;
+    }
+
+    if (lower.includes('others') && (lower.includes('reversal') || lower.includes('credit notes'))) {
+      inReversalOrCdnr = true;
+    }
+
+    if (win.nums.length < 3 || inOtherNegligible) continue;
+
+    if (
+      !parentAllOtherItc &&
+      (lower.includes('all other itc') ||
+        lower.includes('supplies from registered persons other than reverse charge')) &&
+      !lower.includes('credit note')
+    ) {
+      parentAllOtherItc = extract2bNums(win.nums);
+      i = win.endIdx;
+      continue;
+    }
+
+    if (
+      lower.includes('b2b - credit note') ||
+      lower.includes('b2b-credit note') ||
+      lower.includes('credit note') ||
+      (inReversalOrCdnr && lower.includes('cdnr'))
+    ) {
+      const val = extract2bNums(win.nums);
+      cdnrSum = addBreakdowns(cdnrSum, {
+        taxableValue: Math.abs(val.taxableValue),
+        igst: Math.abs(val.igst),
+        cgst: Math.abs(val.cgst),
+        sgst: Math.abs(val.sgst),
+      });
+      cdnrHits++;
+      i = win.endIdx;
+      continue;
+    }
+
+    if (
+      lower.includes('b2b - invoice') ||
+      lower.includes('b2b - debit note') ||
+      lower.includes('b2b-invoice') ||
+      lower.includes('b2b-debit note')
+    ) {
+      b2bChildSum = addBreakdowns(b2bChildSum, extract2bNums(win.nums));
+      b2bChildHits++;
+      i = win.endIdx;
+    }
+  }
+
+  // Invoice-level GSTIN PDF fallback if Summary headings weren't found
+  const b2bItems: ExtractedInvoiceRow[] = [];
+  const cdnrItems: ExtractedInvoiceRow[] = [];
+  if (!parentAllOtherItc && b2bChildHits === 0) {
+    let sectionIsCdnr = false;
+    for (const line of lines) {
+      const lower = line.toLowerCase();
+      if (lower.includes('credit note') || lower.includes('b2b-cdnr') || lower.includes('cdnr')) {
+        sectionIsCdnr = true;
+      } else if (lower.includes('b2b') && !lower.includes('cdnr')) {
+        sectionIsCdnr = false;
+      }
+      const gMatch = line.match(gstinRegex);
+      if (!gMatch) continue;
+      const nums = extractTrailingPdfNumbers(line);
+      if (nums.length >= 4) {
+        const val = pickGstr1RowNumbers(nums, nums.length >= 6);
+        const item: ExtractedInvoiceRow = {
+          monthKey,
+          docNo: '',
+          date: '',
+          partyName: line.slice(gMatch.index! + 15, gMatch.index! + 55).replace(/\d.*$/, '').trim() || gMatch[0],
+          gstin: gMatch[0],
+          isCreditNote: sectionIsCdnr,
+          taxableValue: Math.abs(val.taxableValue),
+          igst: Math.abs(val.igst),
+          cgst: Math.abs(val.cgst),
+          sgst: Math.abs(val.sgst),
+        };
+        if (sectionIsCdnr) {
+          cdnrItems.push(item);
+          cdnrSum = addBreakdowns(cdnrSum, item);
+          cdnrHits++;
+        } else {
+          b2bItems.push(item);
+          b2bChildSum = addBreakdowns(b2bChildSum, item);
+          b2bChildHits++;
+        }
+      }
+    }
+  }
+
+  if (!parentAllOtherItc && b2bChildHits === 0 && cdnrHits === 0) {
+    return null;
+  }
+
+  const finalB2b = parentAllOtherItc ?? b2bChildSum;
+  const b2bByMonth = new Map<string, TaxBreakdown>();
+  const cdnrByMonth = new Map<string, TaxBreakdown>();
+  b2bByMonth.set(monthKey, finalB2b);
+  cdnrByMonth.set(monthKey, cdnrSum);
+
+  return {
+    b2bByMonth,
+    cdnrByMonth,
+    b2bRows: parentAllOtherItc ? 1 : b2bChildHits,
+    cdnrRows: cdnrHits,
+    detectedMonths: [monthKey],
+    b2bItems,
+    cdnrItems,
+  };
+}
+
 export async function extractGstr2bFile(
   buffer: Buffer,
   fileName: string,
@@ -1769,6 +2200,10 @@ export async function extractGstr2bFile(
 ): Promise<Gstr2bExtraction> {
   const format = detectFileFormat(fileName, mimeType);
   if (format === 'pdf') {
+    const pdfLines = await extractPdfTextLines(buffer);
+    const deterministicPdf = tryDeterministicGstr2bPdf(pdfLines, fallbackMonthKey, fileName);
+    if (deterministicPdf) return deterministicPdf;
+
     const parsed = await callGeminiStructuredJson(
       [
         { type: 'document', mime_type: 'application/pdf', data: buffer.toString('base64') },
@@ -1813,6 +2248,7 @@ export async function extractGstr2bFile(
         required: ['monthKey', 'financialYear', 'b2b', 'cdnr'],
       },
       `GSTR-2B PDF "${fileName}"`,
+      pdfDiagnosticHint(pdfLines),
     );
     const fyHint = parseFinancialYear(String(parsed.financialYear || '')) ?? DEFAULT_FY_2025_26;
     const rawMonth =
@@ -2146,6 +2582,22 @@ function extractTallySheet(
     }
   }
 
+  // Fallback header scan for single-month Sales/Purchase Excel/CSV sheets without a Date/Month column
+  let singleMonthFallbackKey: string | null = null;
+  if (headerRowIdx === -1) {
+    for (let r = 0; r < Math.min(25, rows.length); r++) {
+      const row = (rows[r] || []).map((v) => normalizeHeaderCell(v));
+      const hasTaxCol = row.some((c) => c.includes('igst') || c.includes('cgst') || c.includes('sgst') || c.includes('utgst'));
+      const hasValCol = row.some((c) => /\bsales?\b/.test(c) || /\bpurchases?\b/.test(c) || c.includes('taxable') || c.includes('gross total'));
+      if (hasTaxCol && hasValCol) {
+        headerRowIdx = r;
+        const pInfo = extractPeriodFromRows(rows, r + 1, sheetName, fileName);
+        singleMonthFallbackKey = pInfo.monthKey || extractMonthFromFileName(fileName, pInfo.fy ?? DEFAULT_FY_2025_26) || '2025-04';
+        break;
+      }
+    }
+  }
+
   // Also check Tally Monthly Summary where Particulars holds month names and no Date column exists
   if (headerRowIdx === -1) {
     for (let r = 0; r < Math.min(25, rows.length); r++) {
@@ -2315,8 +2767,10 @@ function extractTallySheet(
     }
 
     const rawDate = dateCol >= 0 ? row[dateCol] : '';
-    const parsedMonth = normalizeMonthKey(rawDate, monthHeaderCol >= 0 ? activeFy : undefined, date1904);
-    const monthKey = parsedMonth ? adjustIndianFyMonthKey(parsedMonth, { fileName }) : null;
+    const parsedMonth = rawDate
+      ? normalizeMonthKey(rawDate, monthHeaderCol >= 0 ? activeFy : undefined, date1904)
+      : singleMonthFallbackKey;
+    const monthKey = parsedMonth ? adjustIndianFyMonthKey(parsedMonth, { fileName }) : singleMonthFallbackKey;
 
     if (isVerticalVoucherMode) {
       if (monthKey) {
@@ -2402,6 +2856,138 @@ function extractTallySheet(
   return { totalsByMonth, rowCount, items };
 }
 
+function pickTallyPdfBreakdown(
+  nums: number[],
+  opts: { grossFirst?: boolean },
+): TaxBreakdown {
+  if (nums.length >= 5) {
+    const candLastGross = nums[1] + nums[2] + nums[3] + nums[0];
+    const candFirstGross = nums[1] + nums[2] + nums[3] + nums[4];
+    if (opts.grossFirst || Math.abs(nums[0] - candFirstGross) <= Math.max(5, nums[0] * 0.01)) {
+      return { taxableValue: nums[1], igst: nums[2], cgst: nums[3], sgst: nums[4] };
+    }
+    if (Math.abs(nums[4] - candLastGross) <= Math.max(5, nums[4] * 0.01) || !opts.grossFirst) {
+      return { taxableValue: nums[0], igst: nums[1], cgst: nums[2], sgst: nums[3] };
+    }
+  }
+  if (nums.length === 4) {
+    return { taxableValue: nums[0], igst: nums[1], cgst: nums[2], sgst: nums[3] };
+  }
+  if (nums.length === 3) {
+    if (nums[0] > nums[1] + nums[2] && Math.abs(nums[1] - nums[2]) <= Math.max(1, nums[1] * 0.05)) {
+      return { taxableValue: nums[0], igst: 0, cgst: nums[1], sgst: nums[2] };
+    }
+    return { taxableValue: 0, igst: nums[0], cgst: nums[1], sgst: nums[2] };
+  }
+  return emptyBreakdown();
+}
+
+function tryDeterministicTallyPdf(
+  lines: string[],
+  registerType: 'sales' | 'purchase',
+  fileName: string,
+): TallyRegisterExtraction | null {
+  if (lines.length === 0) return null;
+
+  const fyHint = parseFinancialYear(lines.slice(0, 35).join(' ')) || parseFinancialYear(fileName) || DEFAULT_FY_2025_26;
+  const label = registerType === 'sales' ? 'Sales Register PDF' : 'Purchase Register PDF';
+  const gstinRegex = /\b\d{2}[A-Z]{5}\d{4}[A-Z][A-Z\d]Z[A-Z\d]\b/;
+  const dateTokenRegex = /\b(?:\d{1,2}[-/.]\d{1,2}[-/.]\d{2,4}|\d{1,2}[-/\s](?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*[-/\s']?\d{2,4}|20\d{2}[-/]\d{2}[-/]\d{2})\b/i;
+
+  let grossFirst = false;
+  for (const line of lines.slice(0, 35)) {
+    const l = line.toLowerCase();
+    const gIdx = l.search(/\b(?:gross\s*total|invoice\s*value|bill\s*amount)\b/);
+    const tIdx = l.search(/\b(?:taxable|assessable|sales|purchase)\b/);
+    if (gIdx >= 0 && tIdx >= 0 && gIdx < tIdx) {
+      grossFirst = true;
+    }
+  }
+
+  const totalsByMonth = new Map<string, TaxBreakdown>();
+  const items: ExtractedInvoiceRow[] = [];
+  let rowCount = 0;
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const lower = line.toLowerCase();
+    if (
+      /\b(?:grand\s*total|sub\s*-?\s*total|monthly\s*total|opening\s*balance|closing\s*balance|carried\s*forward|brought\s*forward|\(cancelled\))\b/.test(lower) ||
+      /^total\b/.test(lower)
+    ) {
+      continue;
+    }
+
+    const dMatch = line.match(dateTokenRegex);
+    const gMatch = line.match(gstinRegex);
+    if (!dMatch && !gMatch) continue;
+
+    const win = collectPdfRowWindow(lines, i, {
+      maxLookahead: 2,
+      stopPattern: dateTokenRegex,
+      minNumbers: 4,
+      allowBlankDashes: false,
+    });
+    const nums = win.nums.length >= 4 ? win.nums : extractTrailingPdfNumbers(line);
+    if (nums.length < 3) continue;
+
+    const mkRaw = dMatch ? normalizeMonthKey(dMatch[0], fyHint) : null;
+    const monthKey = mkRaw ? adjustIndianFyMonthKey(mkRaw, { fileName }) : extractPdfPeriodMonth(lines, undefined, fileName);
+    const val = pickTallyPdfBreakdown(nums, { grossFirst });
+    if (val.taxableValue === 0 && val.igst === 0 && val.cgst === 0 && val.sgst === 0) continue;
+
+    totalsByMonth.set(monthKey, addBreakdowns(totalsByMonth.get(monthKey) ?? emptyBreakdown(), val));
+    items.push({
+      monthKey,
+      docNo: '',
+      date: dMatch ? dMatch[0] : '',
+      partyName: win.text
+        .replace(dateTokenRegex, '')
+        .replace(gstinRegex, '')
+        .replace(/[\d,.-]+(?:\s+[\d,.-]+)*$/, '')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .slice(0, 60),
+      gstin: gMatch ? gMatch[0] : '',
+      isCreditNote: lower.includes('credit note') || lower.includes('debit note') || val.taxableValue < 0,
+      taxableValue: round2(val.taxableValue),
+      igst: round2(val.igst),
+      cgst: round2(val.cgst),
+      sgst: round2(val.sgst),
+    });
+    rowCount++;
+    i = win.endIdx;
+  }
+
+  if (rowCount === 0) {
+    for (const line of lines) {
+      const lower = line.toLowerCase();
+      if (/\b(?:total|grand|opening|closing|generation)\b/.test(lower)) continue;
+      const mMatch = line.match(/^(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)(?:\s*[-/]?\s*\d{2,4})?\b/i);
+      if (!mMatch) continue;
+      const nums = extractTrailingPdfNumbers(line);
+      if (nums.length < 3) continue;
+      const mkRaw = normalizeMonthKey(mMatch[0], fyHint);
+      if (!mkRaw) continue;
+      const mk = adjustIndianFyMonthKey(mkRaw, { fileName });
+      const val = pickTallyPdfBreakdown(nums, { grossFirst });
+      if (val.taxableValue === 0 && val.igst === 0 && val.cgst === 0 && val.sgst === 0) continue;
+      totalsByMonth.set(mk, addBreakdowns(totalsByMonth.get(mk) ?? emptyBreakdown(), val));
+      rowCount++;
+    }
+  }
+
+  if (rowCount === 0 || totalsByMonth.size === 0) return null;
+
+  return {
+    totalsByMonth,
+    rowCount,
+    sheetName: label,
+    detectedMonths: Array.from(totalsByMonth.keys()).sort(),
+    items,
+  };
+}
+
 export async function extractTallyFile(
   buffer: Buffer,
   fileName: string,
@@ -2410,6 +2996,10 @@ export async function extractTallyFile(
 ): Promise<TallyRegisterExtraction> {
   const format = detectFileFormat(fileName, mimeType);
   if (format === 'pdf') {
+    const pdfLines = await extractPdfTextLines(buffer);
+    const deterministicPdf = tryDeterministicTallyPdf(pdfLines, registerType, fileName);
+    if (deterministicPdf) return deterministicPdf;
+
     const label = registerType === 'sales' ? 'Sales Register' : 'Purchase Register';
     const parsed = await callGeminiStructuredJson(
       [
@@ -2447,6 +3037,7 @@ export async function extractTallyFile(
         required: ['months'],
       },
       `Tally ${label} PDF "${fileName}"`,
+      pdfDiagnosticHint(pdfLines),
     );
     const totalsByMonth = new Map<string, TaxBreakdown>();
     let totalRows = 0;
@@ -2733,28 +3324,38 @@ export async function extractTable8aFile(
     let creditNotes = emptyBreakdown();
     let ineligible = emptyBreakdown();
     let rowCount = 0;
+    let eligibleRows = 0;
+    let ineligibleRows = 0;
+    const gstinRegex = /\b\d{2}[A-Z]{5}\d{4}[A-Z][A-Z\d]Z[A-Z\d]\b/;
 
     for (let i = 0; i < pdfLines.length; i++) {
-      const line = pdfLines[i];
-      const nextLine = i + 1 < pdfLines.length ? pdfLines[i + 1] : '';
-      const curNums = extractTrailingPdfNumbers(line);
-      const nextNums = extractTrailingPdfNumbers(nextLine);
-      const combined = curNums.length >= 3 ? line : `${line} ${nextLine}`.trim();
-      const nums = curNums.length >= 3 ? curNums : nextNums;
-      const lower = combined.toLowerCase();
+      const win = collectPdfRowWindow(pdfLines, i, {
+        maxLookahead: 2,
+        stopPattern: /^(?:b2b|cdnr|ineligible|blocked|total\s+8a|\d{2}[A-Z]{5}\d{4}[A-Z])/i,
+        minNumbers: 3,
+      });
+      const nums = win.nums;
+      const lower = win.text.toLowerCase();
+      const hasGstin = gstinRegex.test(win.text);
 
-      if (nums.length >= 4 && (lower.includes('ineligible') || lower.includes('blocked'))) {
-        ineligible = addBreakdowns(ineligible, { taxableValue: nums[0], igst: nums[1], cgst: nums[2], sgst: nums[3] });
+      if (nums.length >= 4 && (lower.includes('ineligible') || lower.includes('blocked') || lower.includes('17(5)'))) {
+        const val = pickGstr1RowNumbers(nums, false);
+        ineligible = addBreakdowns(ineligible, val);
         rowCount++;
-        if (curNums.length < 3) i++;
+        ineligibleRows++;
+        i = win.endIdx;
       } else if (nums.length >= 4 && (lower.includes('credit note') || lower.includes('cdnr'))) {
-        creditNotes = addBreakdowns(creditNotes, { taxableValue: nums[0], igst: nums[1], cgst: nums[2], sgst: nums[3] });
+        const val = pickGstr1RowNumbers(nums, false);
+        creditNotes = addBreakdowns(creditNotes, val);
         rowCount++;
-        if (curNums.length < 3) i++;
-      } else if (nums.length >= 4 && (lower.includes('b2b') || lower.includes('eligible') || lower.includes('total 8a'))) {
-        eligibleB2b = addBreakdowns(eligibleB2b, { taxableValue: nums[0], igst: nums[1], cgst: nums[2], sgst: nums[3] });
+        eligibleRows++;
+        i = win.endIdx;
+      } else if (nums.length >= 4 && (lower.includes('b2b') || lower.includes('eligible') || lower.includes('total 8a') || hasGstin)) {
+        const val = pickGstr1RowNumbers(nums, nums.length >= 6);
+        eligibleB2b = addBreakdowns(eligibleB2b, val);
         rowCount++;
-        if (curNums.length < 3) i++;
+        eligibleRows++;
+        i = win.endIdx;
       }
     }
 
@@ -2770,8 +3371,8 @@ export async function extractTable8aFile(
           sgst: round2(eligibleB2b.sgst - creditNotes.sgst),
         },
         rowCount,
-        eligibleRows: rowCount,
-        ineligibleRows: 0,
+        eligibleRows,
+        ineligibleRows,
         sheetBreakdown: [
           {
             sheetName: 'PDF Summary',
@@ -2835,6 +3436,7 @@ export async function extractTable8aFile(
         required: ['eligibleB2b', 'creditNotes', 'ineligible', 'rowCount'],
       },
       `Table 8A PDF "${fileName}"`,
+      pdfDiagnosticHint(pdfLines),
     );
 
     const eB2b: TaxBreakdown = {
@@ -2891,136 +3493,143 @@ export async function extractTable8aFile(
   const sheetBreakdown: Table8aRegisterSummary['sheetBreakdown'] = [];
   const items: ExtractedInvoiceRow[] = [];
 
-  for (const sheetName of workbook.SheetNames) {
-    const lowerSheet = sheetName.trim().toLowerCase();
-    if (
-      lowerSheet === 'read me' ||
-      lowerSheet.includes('instruction') ||
-      lowerSheet === 'summary'
-    ) {
-      continue;
-    }
-
-    const rows = XLSX.utils.sheet_to_json<unknown[]>(workbook.Sheets[sheetName], {
-      header: 1,
-      raw: true,
-      defval: '',
-    });
-    if (rows.length <= 1) continue;
-
-    const { headerRowIdx, taxableCol, igstCol, cgstCol, sgstCol, periodCol } = findGstr2bHeaderAndCols(rows);
-    if (taxableCol === -1 && igstCol === -1 && cgstCol === -1 && sgstCol === -1) continue;
-
-    const { gstinCol, partyCol, docNoCol, dateCol } = findPortalMetadataCols(rows, headerRowIdx);
-    const sheetPeriod = extractPeriodFromRows(rows, Math.max(1, headerRowIdx + 1), sheetName, fileName);
-    const activeFy = sheetPeriod.fy ?? DEFAULT_FY_2025_26;
-    const defaultSheetMonth =
-      sheetPeriod.monthKey || extractMonthFromFileName(fileName, activeFy) || '2025-04';
-
-    // Detect optional Eligibility / ITC Availability and Note Type columns
-    let eligibilityCol = -1;
-    let noteTypeCol = -1;
-    for (let r = Math.max(0, headerRowIdx - 1); r <= Math.min(rows.length - 1, headerRowIdx + 1); r++) {
-      const hdrRow = rows[r] || [];
-      hdrRow.forEach((cell, idx) => {
-        const c = normalizeHeaderCell(cell);
-        if (!c || c.length > 60) return;
-        if (
-          eligibilityCol === -1 &&
-          (c.includes('itc avail') || c.includes('eligib') || c === 'status' || c.includes('itc status'))
-        ) {
-          eligibilityCol = idx;
-        }
-        if (
-          noteTypeCol === -1 &&
-          (c.includes('note type') || c.includes('doc type') || c.includes('document type'))
-        ) {
-          noteTypeCol = idx;
-        }
-      });
-    }
-
-    const startRow = Math.max(1, headerRowIdx + 1);
-    const isCdnrSheet = lowerSheet.includes('cdnr') || lowerSheet.includes('credit note');
-    let sheetRows = 0;
-    let sheetTaxable = 0;
-    let sheetTax = 0;
-
-    for (let r = startRow; r < rows.length; r++) {
-      const row = rows[r] || [];
-      if (row.every((v) => v === '' || v === null || v === undefined)) continue;
-      if (isTotalOrColumnNumberRow(row)) continue;
-
-      const taxable = taxableCol >= 0 ? parseNumeric(row[taxableCol]) : 0;
-      const igst = igstCol >= 0 ? parseNumeric(row[igstCol]) : 0;
-      const cgst = cgstCol >= 0 ? parseNumeric(row[cgstCol]) : 0;
-      const sgst = sgstCol >= 0 ? parseNumeric(row[sgstCol]) : 0;
-      if (taxable === 0 && igst === 0 && cgst === 0 && sgst === 0) continue;
-
-      const entry: TaxBreakdown = { taxableValue: taxable, igst, cgst, sgst };
-      const eligVal = eligibilityCol >= 0 ? normalizeHeaderCell(row[eligibilityCol]) : '';
-      const isIneligible =
-        eligVal === 'no' ||
-        eligVal === 'n' ||
-        eligVal.includes('ineligible') ||
-        eligVal.includes('blocked') ||
-        eligVal.includes('not available');
-
-      const noteTypeVal = noteTypeCol >= 0 ? normalizeHeaderCell(row[noteTypeCol]) : '';
-      const isCreditNoteRow =
-        isCdnrSheet
-          ? !(noteTypeVal.includes('debit') || noteTypeVal === 'dn' || noteTypeVal === 'd')
-          : noteTypeVal.includes('credit') || noteTypeVal === 'cn' || noteTypeVal === 'c';
-
-      if (isIneligible) {
-        ineligible = addBreakdowns(ineligible, entry);
-        ineligibleRows++;
-      } else if (isCreditNoteRow) {
-        creditNotes = addBreakdowns(creditNotes, entry);
-        eligibleRows++;
-      } else {
-        eligibleB2b = addBreakdowns(eligibleB2b, entry);
-        eligibleRows++;
+  const scanWorkbookSheets = (includeSummaryTabs: boolean) => {
+    for (const sheetName of workbook.SheetNames) {
+      const lowerSheet = sheetName.trim().toLowerCase();
+      if (
+        lowerSheet === 'read me' ||
+        lowerSheet.includes('instruction') ||
+        (!includeSummaryTabs && lowerSheet === 'summary')
+      ) {
+        continue;
       }
 
-      let rowMonth = defaultSheetMonth;
-      if (periodCol >= 0 && row[periodCol] !== '' && row[periodCol] !== null && row[periodCol] !== undefined) {
-        const parsedCellMonth = normalizeMonthKey(row[periodCol], activeFy);
-        if (parsedCellMonth) rowMonth = adjustIndianFyMonthKey(parsedCellMonth, { fileName });
-      } else if (dateCol >= 0 && row[dateCol] !== '' && row[dateCol] !== null && row[dateCol] !== undefined) {
-        const parsedDateMonth = normalizeMonthKey(row[dateCol], activeFy);
-        if (parsedDateMonth) rowMonth = adjustIndianFyMonthKey(parsedDateMonth, { fileName });
+      const rows = XLSX.utils.sheet_to_json<unknown[]>(workbook.Sheets[sheetName], {
+        header: 1,
+        raw: true,
+        defval: '',
+      });
+      if (rows.length <= 1) continue;
+
+      const { headerRowIdx, taxableCol, igstCol, cgstCol, sgstCol, periodCol } = findGstr2bHeaderAndCols(rows);
+      if (taxableCol === -1 && igstCol === -1 && cgstCol === -1 && sgstCol === -1) continue;
+
+      const { gstinCol, partyCol, docNoCol, dateCol } = findPortalMetadataCols(rows, headerRowIdx);
+      const sheetPeriod = extractPeriodFromRows(rows, Math.max(1, headerRowIdx + 1), sheetName, fileName);
+      const activeFy = sheetPeriod.fy ?? DEFAULT_FY_2025_26;
+      const defaultSheetMonth =
+        sheetPeriod.monthKey || extractMonthFromFileName(fileName, activeFy) || '2025-04';
+
+      // Detect optional Eligibility / ITC Availability and Note Type columns
+      let eligibilityCol = -1;
+      let noteTypeCol = -1;
+      for (let r = Math.max(0, headerRowIdx - 1); r <= Math.min(rows.length - 1, headerRowIdx + 1); r++) {
+        const hdrRow = rows[r] || [];
+        hdrRow.forEach((cell, idx) => {
+          const c = normalizeHeaderCell(cell);
+          if (!c || c.length > 60) return;
+          if (
+            eligibilityCol === -1 &&
+            (c.includes('itc avail') || c.includes('eligib') || c === 'status' || c.includes('itc status'))
+          ) {
+            eligibilityCol = idx;
+          }
+          if (
+            noteTypeCol === -1 &&
+            (c.includes('note type') || c.includes('doc type') || c.includes('document type'))
+          ) {
+            noteTypeCol = idx;
+          }
+        });
       }
 
-      items.push({
-        monthKey: rowMonth,
-        docNo: docNoCol >= 0 ? String(row[docNoCol] ?? '').trim() : '',
-        date: dateCol >= 0 ? formatExcelDateScalar(row[dateCol]) : '',
-        partyName: partyCol >= 0 ? String(row[partyCol] ?? '').trim() : '',
-        gstin: gstinCol >= 0 ? String(row[gstinCol] ?? '').trim().toUpperCase() : '',
-        isCreditNote: isCreditNoteRow,
-        isIneligible,
-        taxableValue: round2(taxable),
-        igst: round2(igst),
-        cgst: round2(cgst),
-        sgst: round2(sgst),
-      });
+      const startRow = Math.max(1, headerRowIdx + 1);
+      const isCdnrSheet = lowerSheet.includes('cdnr') || lowerSheet.includes('credit note');
+      let sheetRows = 0;
+      let sheetTaxable = 0;
+      let sheetTax = 0;
 
-      rowCount++;
-      sheetRows++;
-      const sign = isCreditNoteRow && !isIneligible ? -1 : 1;
-      sheetTaxable = round2(sheetTaxable + sign * taxable);
-      sheetTax = round2(sheetTax + sign * (igst + cgst + sgst));
-    }
+      for (let r = startRow; r < rows.length; r++) {
+        const row = rows[r] || [];
+        if (row.every((v) => v === '' || v === null || v === undefined)) continue;
+        if (isTotalOrColumnNumberRow(row)) continue;
 
-    if (sheetRows > 0) {
-      sheetBreakdown.push({
-        sheetName,
-        rows: sheetRows,
-        taxableValue: sheetTaxable,
-        totalTax: sheetTax,
-      });
+        const taxable = taxableCol >= 0 ? parseNumeric(row[taxableCol]) : 0;
+        const igst = igstCol >= 0 ? parseNumeric(row[igstCol]) : 0;
+        const cgst = cgstCol >= 0 ? parseNumeric(row[cgstCol]) : 0;
+        const sgst = sgstCol >= 0 ? parseNumeric(row[sgstCol]) : 0;
+        if (taxable === 0 && igst === 0 && cgst === 0 && sgst === 0) continue;
+
+        const entry: TaxBreakdown = { taxableValue: taxable, igst, cgst, sgst };
+        const eligVal = eligibilityCol >= 0 ? normalizeHeaderCell(row[eligibilityCol]) : '';
+        const isIneligible =
+          eligVal === 'no' ||
+          eligVal === 'n' ||
+          eligVal.includes('ineligible') ||
+          eligVal.includes('blocked') ||
+          eligVal.includes('not available');
+
+        const noteTypeVal = noteTypeCol >= 0 ? normalizeHeaderCell(row[noteTypeCol]) : '';
+        const isCreditNoteRow =
+          isCdnrSheet
+            ? !(noteTypeVal.includes('debit') || noteTypeVal === 'dn' || noteTypeVal === 'd')
+            : noteTypeVal.includes('credit') || noteTypeVal === 'cn' || noteTypeVal === 'c';
+
+        if (isIneligible) {
+          ineligible = addBreakdowns(ineligible, entry);
+          ineligibleRows++;
+        } else if (isCreditNoteRow) {
+          creditNotes = addBreakdowns(creditNotes, entry);
+          eligibleRows++;
+        } else {
+          eligibleB2b = addBreakdowns(eligibleB2b, entry);
+          eligibleRows++;
+        }
+
+        let rowMonth = defaultSheetMonth;
+        if (periodCol >= 0 && row[periodCol] !== '' && row[periodCol] !== null && row[periodCol] !== undefined) {
+          const parsedCellMonth = normalizeMonthKey(row[periodCol], activeFy);
+          if (parsedCellMonth) rowMonth = adjustIndianFyMonthKey(parsedCellMonth, { fileName });
+        } else if (dateCol >= 0 && row[dateCol] !== '' && row[dateCol] !== null && row[dateCol] !== undefined) {
+          const parsedDateMonth = normalizeMonthKey(row[dateCol], activeFy);
+          if (parsedDateMonth) rowMonth = adjustIndianFyMonthKey(parsedDateMonth, { fileName });
+        }
+
+        items.push({
+          monthKey: rowMonth,
+          docNo: docNoCol >= 0 ? String(row[docNoCol] ?? '').trim() : '',
+          date: dateCol >= 0 ? formatExcelDateScalar(row[dateCol]) : '',
+          partyName: partyCol >= 0 ? String(row[partyCol] ?? '').trim() : '',
+          gstin: gstinCol >= 0 ? String(row[gstinCol] ?? '').trim().toUpperCase() : '',
+          isCreditNote: isCreditNoteRow,
+          isIneligible,
+          taxableValue: round2(taxable),
+          igst: round2(igst),
+          cgst: round2(cgst),
+          sgst: round2(sgst),
+        });
+
+        rowCount++;
+        sheetRows++;
+        const sign = isCreditNoteRow && !isIneligible ? -1 : 1;
+        sheetTaxable = round2(sheetTaxable + sign * taxable);
+        sheetTax = round2(sheetTax + sign * (igst + cgst + sgst));
+      }
+
+      if (sheetRows > 0) {
+        sheetBreakdown.push({
+          sheetName,
+          rows: sheetRows,
+          taxableValue: sheetTaxable,
+          totalTax: sheetTax,
+        });
+      }
     }
+  };
+
+  scanWorkbookSheets(false);
+  if (rowCount === 0) {
+    scanWorkbookSheets(true);
   }
 
   return {
@@ -3044,37 +3653,57 @@ export async function extractTable8aFile(
 function tryDeterministicGstr9SystemLines(lines: string[], fileName?: string): Gstr9SystemSummary | null {
   if (lines.length === 0) return null;
   const out = emptyGstr9System();
-  const topText = lines.slice(0, 30).join(' ');
+  const topText = lines.slice(0, 35).join(' ');
   const fy = parseFinancialYear(topText) || (fileName ? parseFinancialYear(fileName) : null);
   if (fy) {
     out.financialYear = `${fy.startYear}-${String(fy.endYear).slice(-2)}`;
   }
 
   let hits = 0;
+  let inTable9Section = false;
+  const gstr9Stop = /^(?:4[a-n]\b|5[a-n]\b|6[a-o]\b|7[a-j]\b|8[a-k]\b|9\b|[a-o]\.\s)/i;
 
   for (let i = 0; i < lines.length; i++) {
-    const line = lines[i];
-    const nextLine = i + 1 < lines.length ? lines[i + 1] : '';
-    const curNums = extractTrailingPdfNumbers(line);
-    const nextNums = extractTrailingPdfNumbers(nextLine);
-    const combined = curNums.length >= 3 ? line : `${line} ${nextLine}`.trim();
-    const nums = curNums.length >= 3 ? curNums : nextNums;
+    const rawLower = lines[i].toLowerCase().trim();
+    if (rawLower.includes('table 9') || rawLower.includes('details of tax paid as declared')) {
+      inTable9Section = true;
+    } else if (rawLower.includes('table 10') || rawLower.includes('part v')) {
+      inTable9Section = false;
+    }
+
+    const looksLikeTable5 =
+      rawLower.includes('5m') ||
+      rawLower.includes('5n') ||
+      rawLower.includes('sub-total (5a') ||
+      rawLower.includes('sub-total (a to f') ||
+      rawLower.includes('not payable');
+
+    const win = collectPdfRowWindow(lines, i, {
+      maxLookahead: 3,
+      stopPattern: gstr9Stop,
+      minNumbers: looksLikeTable5 ? 1 : 3,
+      allowBlankDashes: true,
+    });
+    const nums = win.nums;
     if (nums.length === 0) continue;
 
-    const lower = combined.toLowerCase();
+    const lower = win.text.toLowerCase();
     const compact = lower.replace(/\s+/g, '');
 
     // Table 4N / Total Outward Taxable Supplies on which tax is payable
     if (
       nums.length >= 4 &&
+      !lower.includes('input tax credit') &&
+      !lower.includes('table 4a') &&
       (compact.includes('4n') ||
         lower.includes('4n.') ||
+        lower.includes('n. supplies and advances on which tax is to be paid') ||
         lower.includes('supplies and advances on which tax is to be paid') ||
-        (lower.includes('table 4') && lower.includes('total')))
+        (/\btable\s*4\b/.test(lower) && lower.includes('total')))
     ) {
       out.table4Outward = { taxableValue: nums[0], igst: nums[1], cgst: nums[2], sgst: nums[3] };
       hits++;
-      if (curNums.length < 3) i++;
+      i = win.endIdx;
       continue;
     }
 
@@ -3082,12 +3711,14 @@ function tryDeterministicGstr9SystemLines(lines: string[], fileName?: string): G
     if (
       nums.length >= 1 &&
       (compact.includes('5m') ||
+        compact.includes('5n') ||
         lower.includes('sub-total (5a to 5f') ||
+        lower.includes('sub-total (a to f') ||
         lower.includes('supplies on which tax is not payable'))
     ) {
       out.table5Exempt = { taxableValue: nums[0], igst: 0, cgst: 0, sgst: 0 };
       hits++;
-      if (curNums.length < 1) i++;
+      i = win.endIdx;
       continue;
     }
 
@@ -3100,20 +3731,21 @@ function tryDeterministicGstr9SystemLines(lines: string[], fileName?: string): G
     ) {
       out.table6aItc3b = { taxableValue: 0, igst: nums[0], cgst: nums[1], sgst: nums[2] };
       hits++;
-      if (curNums.length < 3) i++;
+      i = win.endIdx;
       continue;
     }
 
-    // Table 6O: Total ITC availed (or 6B Inputs/Capital Goods/Input Services)
+    // Table 6O: Total ITC availed
     if (
       nums.length >= 3 &&
       (compact.includes('6o') ||
         lower.includes('6o.') ||
-        lower.includes('total itc availed'))
+        lower.includes('total itc availed') ||
+        lower.includes('o. total itc availed'))
     ) {
       out.table6bInputsItc = { taxableValue: 0, igst: nums[0], cgst: nums[1], sgst: nums[2] };
       hits++;
-      if (curNums.length < 3) i++;
+      i = win.endIdx;
       continue;
     }
 
@@ -3128,28 +3760,52 @@ function tryDeterministicGstr9SystemLines(lines: string[], fileName?: string): G
     ) {
       out.table8aAutoItc = { taxableValue: 0, igst: nums[0], cgst: nums[1], sgst: nums[2] };
       hits++;
-      if (curNums.length < 3) i++;
+      i = win.endIdx;
       continue;
     }
 
-    // Table 9 Tax Payable / Paid in Cash / Paid through ITC
-    if (nums.length >= 3 && lower.includes('tax payable') && !lower.includes('not payable')) {
+    // Table 9 Summary-row layout (Tax Payable / Paid in Cash / Paid through ITC rows)
+    if (nums.length >= 3 && lower.includes('tax payable') && !lower.includes('not payable') && !lower.includes('paid through cash')) {
       out.table9TaxPayable = { taxableValue: 0, igst: nums[0], cgst: nums[1], sgst: nums[2] };
       hits++;
-      if (curNums.length < 3) i++;
+      i = win.endIdx;
       continue;
     }
-    if (nums.length >= 3 && (lower.includes('paid through cash') || lower.includes('paid in cash'))) {
+    if (nums.length >= 3 && (lower.includes('paid through cash') || lower.includes('paid in cash')) && !lower.includes('tax payable')) {
       out.table9TaxPaidCash = { taxableValue: 0, igst: nums[0], cgst: nums[1], sgst: nums[2] };
       hits++;
-      if (curNums.length < 3) i++;
+      i = win.endIdx;
       continue;
     }
-    if (nums.length >= 3 && (lower.includes('paid through itc') || lower.includes('paid by itc'))) {
+    if (nums.length >= 3 && (lower.includes('paid through itc') || lower.includes('paid by itc')) && !lower.includes('tax payable')) {
       out.table9TaxPaidItc = { taxableValue: 0, igst: nums[0], cgst: nums[1], sgst: nums[2] };
       hits++;
-      if (curNums.length < 3) i++;
+      i = win.endIdx;
       continue;
+    }
+
+    // Official GST Portal Table 9 per-tax-head rows: [Tax Payable, Paid through Cash, ITC IGST, ITC CGST, ITC SGST, Cess]
+    if (inTable9Section && nums.length >= 5) {
+      const itcPaidForRow = round2((nums[2] ?? 0) + (nums[3] ?? 0) + (nums[4] ?? 0));
+      if (lower.includes('integrated tax')) {
+        out.table9TaxPayable.igst = nums[0];
+        out.table9TaxPaidCash.igst = nums[1];
+        out.table9TaxPaidItc.igst = itcPaidForRow;
+        hits++;
+        i = win.endIdx;
+      } else if (lower.includes('central tax')) {
+        out.table9TaxPayable.cgst = nums[0];
+        out.table9TaxPaidCash.cgst = nums[1];
+        out.table9TaxPaidItc.cgst = itcPaidForRow;
+        hits++;
+        i = win.endIdx;
+      } else if (lower.includes('state/ut tax') || lower.includes('state tax')) {
+        out.table9TaxPayable.sgst = nums[0];
+        out.table9TaxPaidCash.sgst = nums[1];
+        out.table9TaxPaidItc.sgst = itcPaidForRow;
+        hits++;
+        i = win.endIdx;
+      }
     }
   }
 
@@ -3195,6 +3851,7 @@ export async function extractGstr9SystemFile(
         required: ['financialYear', 'table4Outward', 'table6aItc3b', 'table8aAutoItc'],
       },
       `GSTR-9 System "${fileName}"`,
+      'spreadsheet missing standard Table 4N / 6A / 8A labels',
     );
     return {
       financialYear: String(parsed.financialYear || '2025-26'),
@@ -3242,6 +3899,7 @@ export async function extractGstr9SystemFile(
       required: ['financialYear', 'table4Outward', 'table6aItc3b', 'table8aAutoItc'],
     },
     `GSTR-9 System PDF "${fileName}"`,
+    pdfDiagnosticHint(pdfLines),
   );
 
   return {
