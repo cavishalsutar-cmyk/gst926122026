@@ -1,13 +1,16 @@
 import ExcelJS from 'exceljs';
 import XLSX from 'xlsx';
 import type {
+  Drc03ActionItem,
   Gstr9RecoLine,
   Gstr9SystemSummary,
+  Gstr9WorkingRow,
   MonthlyGstRecord,
   Table8aRegisterSummary,
   TaxBreakdown,
   TransactionMismatchItem,
   VarianceFlag,
+  VendorRecoSummaryItem,
 } from '../src/types/gst.ts';
 import { FY_2025_26_MONTHS } from '../src/types/gst.ts';
 import { normalizeMonthKey } from './gstExtractor.ts';
@@ -323,11 +326,19 @@ export interface Gstr9WorkbookPayload {
   gstr9RecoLines?: Gstr9RecoLine[];
   variances?: VarianceFlag[];
   transactionMismatches?: TransactionMismatchItem[];
+  vendorRecoSummary?: VendorRecoSummaryItem[];
+  gstr9WorkingRows?: Gstr9WorkingRow[];
+  drc03Checklist?: Drc03ActionItem[];
 }
 
 const GSTR9_SHEET_NAME = 'GSTR-9 Filing & 8A Reco';
 const VARIANCE_SHEET_NAME = 'Variance & Grand Totals';
 const TRANSACTION_SHEET_NAME = 'Transaction Mismatch Report';
+const WORKING_SHEET_NAME = 'GSTR-9 Working (Tables 4-14)';
+const OUTWARD_SHEET_NAME = 'Outward Sales Reco';
+const ITC_RCM_SHEET_NAME = 'ITC & RCM Reco';
+const VENDOR_SHEET_NAME = 'Vendor-Wise ITC & 8A Reco';
+const DRC03_SHEET_NAME = 'DRC-03 & Filing Checklist';
 
 function round2(n: number): number {
   return Math.round((n || 0) * 100) / 100;
@@ -924,6 +935,539 @@ function writeTransactionMismatchSheet(
   return TRANSACTION_SHEET_NAME;
 }
 
+function writeGstr9WorkingSheet(wb: ExcelJS.Workbook, rows: Gstr9WorkingRow[]): string {
+  const existing = wb.getWorksheet(WORKING_SHEET_NAME);
+  if (existing) wb.removeWorksheet(existing.id);
+
+  const s = wb.addWorksheet(WORKING_SHEET_NAME);
+  s.mergeCells('B2:M2');
+  s.getCell('B2').value = 'GSTR-9 ANNUAL RETURN WORKING SHEET (TABLES 4–14) — FY 2025-26';
+  styleHeaderCell(s.getCell('B2'), 'FF0F172A');
+  s.getRow(2).height = 28;
+
+  const headers = [
+    'GSTR-9 Table',
+    'Part',
+    'Description',
+    'Primary Source',
+    'Taxable Value',
+    'IGST',
+    'CGST',
+    'SGST',
+    'Total Tax',
+    'System GSTR-9 Tax',
+    'Variance vs System',
+    'Filing Guidance',
+  ];
+  const cols = ['B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'K', 'L', 'M'];
+  cols.forEach((col, i) => {
+    s.getCell(`${col}4`).value = headers[i];
+    styleHeaderCell(s.getCell(`${col}4`), 'FF334155');
+  });
+
+  rows.forEach((item, idx) => {
+    const r = 5 + idx;
+    const isHighlight = item.tableNo.includes('6J') || item.tableNo.includes('8D') || item.tableNo.includes('4N');
+    const bg = isHighlight ? 'FFF1F5F9' : undefined;
+    s.getCell(`B${r}`).value = item.tableNo;
+    styleDataCell(s.getCell(`B${r}`), false, true, bg);
+    s.getCell(`C${r}`).value = item.part;
+    styleDataCell(s.getCell(`C${r}`), false, false, bg);
+    s.getCell(`D${r}`).value = item.description;
+    styleDataCell(s.getCell(`D${r}`), false, isHighlight, bg);
+    s.getCell(`E${r}`).value = item.sourceRef;
+    styleDataCell(s.getCell(`E${r}`), false, false, bg);
+    s.getCell(`F${r}`).value = item.taxableValue;
+    styleDataCell(s.getCell(`F${r}`), true, false, bg);
+    s.getCell(`G${r}`).value = item.igst;
+    styleDataCell(s.getCell(`G${r}`), true, false, bg);
+    s.getCell(`H${r}`).value = item.cgst;
+    styleDataCell(s.getCell(`H${r}`), true, false, bg);
+    s.getCell(`I${r}`).value = item.sgst;
+    styleDataCell(s.getCell(`I${r}`), true, false, bg);
+    setFormulaWithResult(s.getCell(`J${r}`), `SUM(G${r}:I${r})`, item.totalTax);
+    styleDataCell(s.getCell(`J${r}`), true, true, bg);
+    s.getCell(`K${r}`).value = item.systemValueTax;
+    styleDataCell(s.getCell(`K${r}`), true, false, bg);
+    setFormulaWithResult(s.getCell(`L${r}`), `IF(K${r}=0,0,J${r}-K${r})`, item.varianceTax);
+    styleDataCell(s.getCell(`L${r}`), true, item.varianceTax !== 0, item.varianceTax !== 0 ? 'FFFFF1F2' : bg);
+    s.getCell(`M${r}`).value = item.filingGuidance;
+    styleDataCell(s.getCell(`M${r}`), false, false, bg);
+  });
+
+  const widths: Record<string, number> = {
+    A: 4,
+    B: 15,
+    C: 10,
+    D: 44,
+    E: 26,
+    F: 15,
+    G: 14,
+    H: 14,
+    I: 14,
+    J: 15,
+    K: 17,
+    L: 17,
+    M: 52,
+  };
+  Object.entries(widths).forEach(([col, w]) => {
+    s.getColumn(col).width = w;
+  });
+
+  return WORKING_SHEET_NAME;
+}
+
+function writeOutwardSalesRecoSheet(wb: ExcelJS.Workbook, months: MonthlyGstRecord[]): string {
+  const existing = wb.getWorksheet(OUTWARD_SHEET_NAME);
+  if (existing) wb.removeWorksheet(existing.id);
+
+  const s = wb.addWorksheet(OUTWARD_SHEET_NAME);
+  s.mergeCells('B2:P2');
+  s.getCell('B2').value = 'OUTWARD SALES RECONCILIATION (GSTR-1 vs GSTR-3B 3.1a vs TALLY) — GSTR-9 TABLE 4 & 10/11';
+  styleHeaderCell(s.getCell('B2'), 'FF0F172A');
+  s.getRow(2).height = 28;
+
+  const headers = [
+    'Month',
+    'GSTR-1 Taxable',
+    'GSTR-1 Tax',
+    'GSTR-3B (3.1a) Taxable',
+    'GSTR-3B Tax',
+    'Tally Sales Taxable',
+    'Tally Sales Tax',
+    'Diff Taxable (1 - 3B)',
+    'Diff Tax (1 - 3B)',
+    'Diff Taxable (1 - Tally)',
+    'Diff Tax (1 - Tally)',
+    'Diff Taxable (3B - Tally)',
+    'Diff Tax (3B - Tally)',
+    'RCM Declared (3.1d) Tax',
+    'GSTR-9 Table 4 / 10 Impact',
+  ];
+  const cols = ['B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'K', 'L', 'M', 'N', 'O', 'P'];
+  cols.forEach((col, i) => {
+    s.getCell(`${col}4`).value = headers[i];
+    styleHeaderCell(s.getCell(`${col}4`), 'FF334155');
+  });
+
+  const taxSum = (b: TaxBreakdown | null) => (b ? round2(b.igst + b.cgst + b.sgst) : 0);
+  let r = 5;
+  const sums = new Array<number>(13).fill(0);
+
+  for (const m of months) {
+    const g1Taxb = m.salesGstr1?.taxableValue ?? 0;
+    const g1Tax = taxSum(m.salesGstr1);
+    const g3Taxb = m.salesGstr3b?.taxableValue ?? 0;
+    const g3Tax = taxSum(m.salesGstr3b);
+    const tTaxb = m.salesTally?.taxableValue ?? 0;
+    const tTax = taxSum(m.salesTally);
+    const rcmTax = taxSum(m.rcmDeclared3b);
+
+    const d13bTaxb = round2(g1Taxb - g3Taxb);
+    const d13bTax = round2(g1Tax - g3Tax);
+    const d1tTaxb = round2(g1Taxb - tTaxb);
+    const d1tTax = round2(g1Tax - tTax);
+    const d3tTaxb = round2(g3Taxb - tTaxb);
+    const d3tTax = round2(g3Tax - tTax);
+
+    const hasDiff = Math.abs(d13bTax) > 10 || Math.abs(d1tTax) > 10 || Math.abs(d3tTax) > 10;
+    const note = !hasDiff
+      ? 'Aligned for Table 4'
+      : d13bTax > 10
+        ? 'GSTR-1 > 3B: Verify Table 10/11 or DRC-03'
+        : 'Outward variance — verify Table 4 vs 9';
+    const bg = hasDiff ? 'FFFFFBEB' : undefined;
+
+    s.getCell(`B${r}`).value = m.monthLabel;
+    styleDataCell(s.getCell(`B${r}`), false, false, bg);
+    s.getCell(`C${r}`).value = g1Taxb;
+    styleDataCell(s.getCell(`C${r}`), true, false, bg);
+    s.getCell(`D${r}`).value = g1Tax;
+    styleDataCell(s.getCell(`D${r}`), true, false, bg);
+    s.getCell(`E${r}`).value = g3Taxb;
+    styleDataCell(s.getCell(`E${r}`), true, false, bg);
+    s.getCell(`F${r}`).value = g3Tax;
+    styleDataCell(s.getCell(`F${r}`), true, false, bg);
+    s.getCell(`G${r}`).value = tTaxb;
+    styleDataCell(s.getCell(`G${r}`), true, false, bg);
+    s.getCell(`H${r}`).value = tTax;
+    styleDataCell(s.getCell(`H${r}`), true, false, bg);
+
+    setFormulaWithResult(s.getCell(`I${r}`), `C${r}-E${r}`, d13bTaxb);
+    styleDataCell(s.getCell(`I${r}`), true, d13bTaxb !== 0, bg);
+    setFormulaWithResult(s.getCell(`J${r}`), `D${r}-F${r}`, d13bTax);
+    styleDataCell(s.getCell(`J${r}`), true, d13bTax !== 0, bg);
+    setFormulaWithResult(s.getCell(`K${r}`), `C${r}-G${r}`, d1tTaxb);
+    styleDataCell(s.getCell(`K${r}`), true, d1tTaxb !== 0, bg);
+    setFormulaWithResult(s.getCell(`L${r}`), `D${r}-H${r}`, d1tTax);
+    styleDataCell(s.getCell(`L${r}`), true, d1tTax !== 0, bg);
+    setFormulaWithResult(s.getCell(`M${r}`), `E${r}-G${r}`, d3tTaxb);
+    styleDataCell(s.getCell(`M${r}`), true, d3tTaxb !== 0, bg);
+    setFormulaWithResult(s.getCell(`N${r}`), `F${r}-H${r}`, d3tTax);
+    styleDataCell(s.getCell(`N${r}`), true, d3tTax !== 0, bg);
+
+    s.getCell(`O${r}`).value = rcmTax;
+    styleDataCell(s.getCell(`O${r}`), true, false, bg);
+    s.getCell(`P${r}`).value = note;
+    styleDataCell(s.getCell(`P${r}`), false, false, bg);
+
+    [g1Taxb, g1Tax, g3Taxb, g3Tax, tTaxb, tTax, d13bTaxb, d13bTax, d1tTaxb, d1tTax, d3tTaxb, d3tTax, rcmTax].forEach(
+      (v, idx) => {
+        sums[idx] = round2(sums[idx] + v);
+      },
+    );
+    r++;
+  }
+
+  const lastRow = Math.max(5, r - 1);
+  s.getCell(`B${r}`).value = 'GRAND TOTAL';
+  styleDataCell(s.getCell(`B${r}`), false, true, 'FFE2E8F0');
+  ['C', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'K', 'L', 'M', 'N', 'O'].forEach((col, idx) => {
+    setFormulaWithResult(s.getCell(`${col}${r}`), `SUM(${col}5:${col}${lastRow})`, sums[idx]);
+    styleDataCell(s.getCell(`${col}${r}`), true, true, 'FFE2E8F0');
+  });
+  s.getCell(`P${r}`).value = 'Annual GSTR-9 Table 4 & 10/11 Reference';
+  styleDataCell(s.getCell(`P${r}`), false, true, 'FFE2E8F0');
+
+  ['B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'K', 'L', 'M', 'N', 'O', 'P'].forEach((col, idx) => {
+    s.getColumn(col).width = idx === 0 ? 15 : idx === 14 ? 36 : 16;
+  });
+  s.getColumn('A').width = 4;
+
+  return OUTWARD_SHEET_NAME;
+}
+
+function writeItcRcmRecoSheet(
+  wb: ExcelJS.Workbook,
+  months: MonthlyGstRecord[],
+  table8aRegister?: Table8aRegisterSummary | null,
+): string {
+  const existing = wb.getWorksheet(ITC_RCM_SHEET_NAME);
+  if (existing) wb.removeWorksheet(existing.id);
+
+  const s = wb.addWorksheet(ITC_RCM_SHEET_NAME);
+  s.mergeCells('B2:O2');
+  s.getCell('B2').value = 'ITC & RCM RECONCILIATION (GSTR-2B vs GSTR-3B 4A5 vs TALLY vs RCM) — GSTR-9 TABLE 6 & 8';
+  styleHeaderCell(s.getCell('B2'), 'FF0F172A');
+  s.getRow(2).height = 28;
+
+  const headers = [
+    'Month',
+    '2B B2B Tax',
+    '2B CDNR Tax',
+    '2B Net ITC Tax',
+    '3B ITC Claimed (4A5)',
+    'Diff ITC (2B Net - 3B)',
+    'Tally Purchase Taxable',
+    'Tally Purchase Tax',
+    'Diff Pur. Tax (2B Net - Tally)',
+    'RCM Declared (3.1d) Tax',
+    'RCM Claimed (4A3) Tax',
+    'RCM Diff (Decl - Claim)',
+    'GSTR-9 Table 6/8 Impact',
+  ];
+  const cols = ['B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'K', 'L', 'M', 'N'];
+  cols.forEach((col, i) => {
+    s.getCell(`${col}4`).value = headers[i];
+    styleHeaderCell(s.getCell(`${col}4`), 'FF334155');
+  });
+
+  const taxSum = (b: TaxBreakdown | null) => (b ? round2(b.igst + b.cgst + b.sgst) : 0);
+  let r = 5;
+  const sums = new Array<number>(11).fill(0);
+
+  for (const m of months) {
+    const b2bTax = taxSum(m.inwardGstr2b);
+    const cdnrTax = taxSum(m.creditNote2b);
+    const net2bTax = round2(b2bTax - cdnrTax);
+    const itc3bTax = taxSum(m.inwardGstr3bItc);
+    const itcDiff = round2(net2bTax - itc3bTax);
+    const purTaxb = m.purchaseTally?.taxableValue ?? 0;
+    const purTax = taxSum(m.purchaseTally);
+    const purDiff = round2(net2bTax - purTax);
+    const rcmDecl = taxSum(m.rcmDeclared3b);
+    const rcmClaim = taxSum(m.rcmClaimed3b);
+    const rcmDiff = round2(rcmDecl - rcmClaim);
+
+    const isWarn = itcDiff < -10 || Math.abs(rcmDiff) > 10;
+    const note = isWarn
+      ? itcDiff < -10
+        ? 'Excess ITC claimed vs 2B Net (DRC-03 check)'
+        : 'RCM Declared vs Claimed mismatch'
+      : itcDiff > 10
+        ? 'Unclaimed 2B ITC (check Table 8C/8E)'
+        : 'ITC & RCM aligned';
+    const bg = isWarn ? 'FFFFF1F2' : itcDiff > 10 ? 'FFFFFBEB' : undefined;
+
+    s.getCell(`B${r}`).value = m.monthLabel;
+    styleDataCell(s.getCell(`B${r}`), false, false, bg);
+    s.getCell(`C${r}`).value = b2bTax;
+    styleDataCell(s.getCell(`C${r}`), true, false, bg);
+    s.getCell(`D${r}`).value = cdnrTax;
+    styleDataCell(s.getCell(`D${r}`), true, false, bg);
+    setFormulaWithResult(s.getCell(`E${r}`), `C${r}-D${r}`, net2bTax);
+    styleDataCell(s.getCell(`E${r}`), true, true, bg);
+    s.getCell(`F${r}`).value = itc3bTax;
+    styleDataCell(s.getCell(`F${r}`), true, false, bg);
+    setFormulaWithResult(s.getCell(`G${r}`), `E${r}-F${r}`, itcDiff);
+    styleDataCell(s.getCell(`G${r}`), true, itcDiff !== 0, bg);
+    s.getCell(`H${r}`).value = purTaxb;
+    styleDataCell(s.getCell(`H${r}`), true, false, bg);
+    s.getCell(`I${r}`).value = purTax;
+    styleDataCell(s.getCell(`I${r}`), true, false, bg);
+    setFormulaWithResult(s.getCell(`J${r}`), `E${r}-I${r}`, purDiff);
+    styleDataCell(s.getCell(`J${r}`), true, purDiff !== 0, bg);
+    s.getCell(`K${r}`).value = rcmDecl;
+    styleDataCell(s.getCell(`K${r}`), true, false, bg);
+    s.getCell(`L${r}`).value = rcmClaim;
+    styleDataCell(s.getCell(`L${r}`), true, false, bg);
+    setFormulaWithResult(s.getCell(`M${r}`), `K${r}-L${r}`, rcmDiff);
+    styleDataCell(s.getCell(`M${r}`), true, rcmDiff !== 0, bg);
+    s.getCell(`N${r}`).value = note;
+    styleDataCell(s.getCell(`N${r}`), false, false, bg);
+
+    [b2bTax, cdnrTax, net2bTax, itc3bTax, itcDiff, purTaxb, purTax, purDiff, rcmDecl, rcmClaim, rcmDiff].forEach(
+      (v, idx) => {
+        sums[idx] = round2(sums[idx] + v);
+      },
+    );
+    r++;
+  }
+
+  const lastRow = Math.max(5, r - 1);
+  s.getCell(`B${r}`).value = 'GRAND TOTAL';
+  styleDataCell(s.getCell(`B${r}`), false, true, 'FFE2E8F0');
+  ['C', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'K', 'L', 'M'].forEach((col, idx) => {
+    setFormulaWithResult(s.getCell(`${col}${r}`), `SUM(${col}5:${col}${lastRow})`, sums[idx]);
+    styleDataCell(s.getCell(`${col}${r}`), true, true, 'FFE2E8F0');
+  });
+  s.getCell(`N${r}`).value = 'Annual ITC & RCM Totals';
+  styleDataCell(s.getCell(`N${r}`), false, true, 'FFE2E8F0');
+
+  if (table8aRegister) {
+    const r8a = r + 2;
+    s.mergeCells(`B${r8a}:N${r8a}`);
+    s.getCell(`B${r8a}`).value = 'ANNUAL TABLE 8A REGISTER vs GSTR-2B & GSTR-3B TIE-OUT';
+    styleHeaderCell(s.getCell(`B${r8a}`), 'FF1E293B');
+
+    const rInfo = r8a + 1;
+    const net8aTax = taxSum(table8aRegister.netAvailable8a);
+    const ineligTax = taxSum(table8aRegister.ineligible);
+    s.getCell(`B${rInfo}`).value = 'Table 8A Net Eligible ITC';
+    styleDataCell(s.getCell(`B${rInfo}`), false, true);
+    s.getCell(`C${rInfo}`).value = taxSum(table8aRegister.eligibleB2b);
+    styleDataCell(s.getCell(`C${rInfo}`), true);
+    s.getCell(`D${rInfo}`).value = taxSum(table8aRegister.creditNotes);
+    styleDataCell(s.getCell(`D${rInfo}`), true);
+    s.getCell(`E${rInfo}`).value = net8aTax;
+    styleDataCell(s.getCell(`E${rInfo}`), true, true, 'FFF1F5F9');
+    s.getCell(`F${rInfo}`).value = sums[3];
+    styleDataCell(s.getCell(`F${rInfo}`), true);
+    setFormulaWithResult(s.getCell(`G${rInfo}`), `E${rInfo}-F${r}`, round2(net8aTax - sums[3]));
+    styleDataCell(s.getCell(`G${rInfo}`), true, true, 'FFFEF3C7');
+    s.getCell(`H${rInfo}`).value = table8aRegister.ineligible.taxableValue;
+    styleDataCell(s.getCell(`H${rInfo}`), true);
+    s.getCell(`I${rInfo}`).value = ineligTax;
+    styleDataCell(s.getCell(`I${rInfo}`), true);
+    s.getCell(`N${rInfo}`).value = 'Col G shows Table 8D (8A Net minus 3B 4A5); Col I shows Blocked 8A Tax';
+    styleDataCell(s.getCell(`N${rInfo}`), false);
+  }
+
+  cols.forEach((col, idx) => {
+    s.getColumn(col).width = idx === 0 ? 22 : idx === cols.length - 1 ? 38 : 16;
+  });
+  s.getColumn('A').width = 4;
+
+  return ITC_RCM_SHEET_NAME;
+}
+
+function writeVendorRecoSheet(wb: ExcelJS.Workbook, vendors: VendorRecoSummaryItem[]): string {
+  const existing = wb.getWorksheet(VENDOR_SHEET_NAME);
+  if (existing) wb.removeWorksheet(existing.id);
+
+  const s = wb.addWorksheet(VENDOR_SHEET_NAME);
+  s.mergeCells('B2:O2');
+  s.getCell('B2').value = 'VENDOR-WISE ITC & TABLE 8A RECONCILIATION (BY SUPPLIER GSTIN / PARTY)';
+  styleHeaderCell(s.getCell('B2'), 'FF0F172A');
+  s.getRow(2).height = 28;
+
+  const headers = [
+    'Supplier GSTIN',
+    'Party / Legal Name',
+    'Status',
+    'Tx Count',
+    'Tally Taxable',
+    'Tally Tax',
+    '2B Net Taxable',
+    '2B Net Tax',
+    '8A Eligible Taxable',
+    '8A Eligible Tax',
+    '8A Ineligible Tax',
+    'Taxable Diff',
+    'Tax Diff',
+    'Recommended Vendor Action',
+  ];
+  const cols = ['B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'K', 'L', 'M', 'N', 'O'];
+  cols.forEach((col, i) => {
+    s.getCell(`${col}4`).value = headers[i];
+    styleHeaderCell(s.getCell(`${col}4`), 'FF334155');
+  });
+
+  const statusText: Record<VendorRecoSummaryItem['status'], string> = {
+    matched: 'MATCHED',
+    excess_in_books: 'EXCESS IN BOOKS',
+    missing_in_books: 'MISSING IN BOOKS',
+    ineligible_only: 'INELIGIBLE (8A)',
+    mismatch: 'MISMATCH',
+  };
+
+  let r = 5;
+  const sums = new Array<number>(10).fill(0);
+
+  for (const v of vendors) {
+    const bg =
+      v.status === 'matched'
+        ? undefined
+        : v.status === 'missing_in_books' || v.status === 'mismatch'
+          ? 'FFFFF1F2'
+          : 'FFFFFBEB';
+
+    s.getCell(`B${r}`).value = v.gstin;
+    styleDataCell(s.getCell(`B${r}`), false, false, bg);
+    s.getCell(`C${r}`).value = v.partyName;
+    styleDataCell(s.getCell(`C${r}`), false, true, bg);
+    s.getCell(`D${r}`).value = statusText[v.status];
+    styleDataCell(s.getCell(`D${r}`), false, true, bg);
+    s.getCell(`E${r}`).value = v.txCount;
+    styleDataCell(s.getCell(`E${r}`), true, false, bg);
+    s.getCell(`F${r}`).value = v.tallyTaxable;
+    styleDataCell(s.getCell(`F${r}`), true, false, bg);
+    s.getCell(`G${r}`).value = v.tallyTax;
+    styleDataCell(s.getCell(`G${r}`), true, false, bg);
+    s.getCell(`H${r}`).value = v.portal2bTaxable;
+    styleDataCell(s.getCell(`H${r}`), true, false, bg);
+    s.getCell(`I${r}`).value = v.portal2bTax;
+    styleDataCell(s.getCell(`I${r}`), true, false, bg);
+    s.getCell(`J${r}`).value = v.table8aEligibleTaxable;
+    styleDataCell(s.getCell(`J${r}`), true, false, bg);
+    s.getCell(`K${r}`).value = v.table8aEligibleTax;
+    styleDataCell(s.getCell(`K${r}`), true, false, bg);
+    s.getCell(`L${r}`).value = v.table8aIneligibleTax;
+    styleDataCell(s.getCell(`L${r}`), true, false, bg);
+    s.getCell(`M${r}`).value = v.taxableDiff;
+    styleDataCell(s.getCell(`M${r}`), true, v.taxableDiff !== 0, bg);
+    s.getCell(`N${r}`).value = v.taxDiff;
+    styleDataCell(s.getCell(`N${r}`), true, v.taxDiff !== 0, bg);
+    s.getCell(`O${r}`).value = v.actionNote;
+    styleDataCell(s.getCell(`O${r}`), false, false, bg);
+
+    [
+      v.txCount,
+      v.tallyTaxable,
+      v.tallyTax,
+      v.portal2bTaxable,
+      v.portal2bTax,
+      v.table8aEligibleTaxable,
+      v.table8aEligibleTax,
+      v.table8aIneligibleTax,
+      v.taxableDiff,
+      v.taxDiff,
+    ].forEach((val, idx) => {
+      sums[idx] = round2(sums[idx] + val);
+    });
+    r++;
+  }
+
+  const lastRow = Math.max(5, r - 1);
+  s.getCell(`B${r}`).value = 'GRAND TOTAL';
+  styleDataCell(s.getCell(`B${r}`), false, true, 'FFE2E8F0');
+  s.getCell(`C${r}`).value = `${vendors.length} Supplier(s)`;
+  styleDataCell(s.getCell(`C${r}`), false, true, 'FFE2E8F0');
+  s.getCell(`D${r}`).value = `${vendors.filter((v) => v.status !== 'matched').length} Action(s)`;
+  styleDataCell(s.getCell(`D${r}`), false, true, 'FFE2E8F0');
+  ['E', 'F', 'G', 'H', 'I', 'J', 'K', 'L', 'M', 'N'].forEach((col, idx) => {
+    setFormulaWithResult(s.getCell(`${col}${r}`), `SUM(${col}5:${col}${lastRow})`, sums[idx]);
+    styleDataCell(s.getCell(`${col}${r}`), true, true, 'FFE2E8F0');
+  });
+  s.getCell(`O${r}`).value = 'Ties to Transaction Mismatch Report Grand Total';
+  styleDataCell(s.getCell(`O${r}`), false, true, 'FFE2E8F0');
+
+  const widths: Record<string, number> = {
+    A: 4,
+    B: 20,
+    C: 28,
+    D: 18,
+    E: 10,
+    F: 15,
+    G: 14,
+    H: 15,
+    I: 14,
+    J: 17,
+    K: 14,
+    L: 16,
+    M: 15,
+    N: 14,
+    O: 48,
+  };
+  Object.entries(widths).forEach(([col, w]) => {
+    s.getColumn(col).width = w;
+  });
+
+  return VENDOR_SHEET_NAME;
+}
+
+function writeDrc03ChecklistSheet(wb: ExcelJS.Workbook, checks: Drc03ActionItem[]): string {
+  const existing = wb.getWorksheet(DRC03_SHEET_NAME);
+  if (existing) wb.removeWorksheet(existing.id);
+
+  const s = wb.addWorksheet(DRC03_SHEET_NAME);
+  s.mergeCells('B2:G2');
+  s.getCell('B2').value = 'GSTR-9 PRE-FILING & DRC-03 LIABILITY CHECKLIST';
+  styleHeaderCell(s.getCell('B2'), 'FF0F172A');
+  s.getRow(2).height = 28;
+
+  ['Category', 'Audit Check', 'Status', 'Tax Impact (₹)', 'Severity', 'Recommended Action Before Filing GSTR-9'].forEach(
+    (lbl, idx) => {
+      const col = ['B', 'C', 'D', 'E', 'F', 'G'][idx];
+      s.getCell(`${col}4`).value = lbl;
+      styleHeaderCell(s.getCell(`${col}4`), 'FF334155');
+    },
+  );
+
+  let r = 5;
+  for (const c of checks) {
+    const bg = c.severity === 'critical' ? 'FFFFF1F2' : c.severity === 'minor' ? 'FFFFFBEB' : undefined;
+    s.getCell(`B${r}`).value = c.category;
+    styleDataCell(s.getCell(`B${r}`), false, true, bg);
+    s.getCell(`C${r}`).value = c.checkTitle;
+    styleDataCell(s.getCell(`C${r}`), false, false, bg);
+    s.getCell(`D${r}`).value = c.statusLabel;
+    styleDataCell(s.getCell(`D${r}`), false, true, bg);
+    s.getCell(`E${r}`).value = c.amountImpact;
+    styleDataCell(s.getCell(`E${r}`), true, c.amountImpact !== 0, bg);
+    s.getCell(`F${r}`).value = c.severity.toUpperCase();
+    styleDataCell(s.getCell(`F${r}`), false, true, bg);
+    s.getCell(`G${r}`).value = c.recommendedAction;
+    styleDataCell(s.getCell(`G${r}`), false, false, bg);
+    r++;
+  }
+
+  const widths: Record<string, number> = {
+    A: 4,
+    B: 26,
+    C: 42,
+    D: 24,
+    E: 16,
+    F: 12,
+    G: 62,
+  };
+  Object.entries(widths).forEach(([col, w]) => {
+    s.getColumn(col).width = w;
+  });
+
+  return DRC03_SHEET_NAME;
+}
+
 function writeGstr9Sheet(
   wb: ExcelJS.Workbook,
   comparisonSheetName: string,
@@ -1107,6 +1651,7 @@ export async function populateComparisonWorkbook(
   gstr9SheetName?: string;
   varianceSheetName?: string;
   transactionSheetName?: string;
+  generatedSheets: string[];
   usedUploadedTemplate: boolean;
   warnings: string[];
 }> {
@@ -1194,11 +1739,23 @@ export async function populateComparisonWorkbook(
     gstr9SheetName = writeGstr9Sheet(wb, sheet.name, gstr9Payload);
   }
 
+  if (gstr9Payload?.gstr9WorkingRows && gstr9Payload.gstr9WorkingRows.length > 0) {
+    writeGstr9WorkingSheet(wb, gstr9Payload.gstr9WorkingRows);
+  }
+  writeOutwardSalesRecoSheet(wb, months);
+  writeItcRcmRecoSheet(wb, months, gstr9Payload?.table8aRegister);
+  if (gstr9Payload?.vendorRecoSummary && gstr9Payload.vendorRecoSummary.length > 0) {
+    writeVendorRecoSheet(wb, gstr9Payload.vendorRecoSummary);
+  }
+
   const varianceSheetName = writeVarianceAndGrandTotalsSheet(wb, months, gstr9Payload?.variances ?? []);
   const transactionSheetName =
     gstr9Payload?.transactionMismatches && gstr9Payload.transactionMismatches.length > 0
       ? writeTransactionMismatchSheet(wb, gstr9Payload.transactionMismatches)
       : undefined;
+  if (gstr9Payload?.drc03Checklist && gstr9Payload.drc03Checklist.length > 0) {
+    writeDrc03ChecklistSheet(wb, gstr9Payload.drc03Checklist);
+  }
 
   wb.calcProperties.fullCalcOnLoad = true;
 
@@ -1209,6 +1766,7 @@ export async function populateComparisonWorkbook(
     gstr9SheetName,
     varianceSheetName,
     transactionSheetName,
+    generatedSheets: wb.worksheets.map((ws) => ws.name),
     usedUploadedTemplate,
     warnings,
   };

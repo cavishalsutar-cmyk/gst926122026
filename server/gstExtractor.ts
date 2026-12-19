@@ -2,8 +2,10 @@ import { GoogleGenAI } from '@google/genai';
 import * as pdfjsLib from 'pdfjs-dist/legacy/build/pdf.mjs';
 import XLSX from 'xlsx';
 import type {
+  Drc03ActionItem,
   Gstr9RecoLine,
   Gstr9SystemSummary,
+  Gstr9WorkingRow,
   MonthlyGstRecord,
   ParsedSourceInfo,
   Table8aRegisterSummary,
@@ -11,6 +13,7 @@ import type {
   TransactionMismatchItem,
   VarianceFlag,
   VarianceSeverity,
+  VendorRecoSummaryItem,
 } from '../src/types/gst.ts';
 import { FY_2025_26_MONTHS } from '../src/types/gst.ts';
 
@@ -3912,6 +3915,516 @@ export function buildTransactionMismatches(
   });
 }
 
+export function buildVendorRecoSummary(items: TransactionMismatchItem[]): VendorRecoSummaryItem[] {
+  if (items.length === 0) return [];
+  const taxSum = (b: TaxBreakdown | null | undefined) => (b ? round2(b.igst + b.cgst + b.sgst) : 0);
+
+  interface Bucket {
+    partyName: string;
+    gstin: string;
+    txCount: number;
+    matchedCount: number;
+    mismatchCount: number;
+    tallyTaxable: number;
+    tallyTax: number;
+    portal2bTaxable: number;
+    portal2bTax: number;
+    table8aEligibleTaxable: number;
+    table8aEligibleTax: number;
+    table8aIneligibleTax: number;
+  }
+
+  const map = new Map<string, Bucket>();
+  for (const item of items) {
+    const cleanGstin = item.gstin && item.gstin !== '—' ? item.gstin.toUpperCase() : '';
+    const cleanParty = item.partyName && item.partyName !== '—' ? item.partyName : 'Unidentified Supplier';
+    const key = cleanGstin || `NAME:${cleanParty.toLowerCase().replace(/[^a-z0-9]/g, '')}`;
+
+    let b = map.get(key);
+    if (!b) {
+      b = {
+        partyName: cleanParty,
+        gstin: cleanGstin || 'Unregistered / Missing',
+        txCount: 0,
+        matchedCount: 0,
+        mismatchCount: 0,
+        tallyTaxable: 0,
+        tallyTax: 0,
+        portal2bTaxable: 0,
+        portal2bTax: 0,
+        table8aEligibleTaxable: 0,
+        table8aEligibleTax: 0,
+        table8aIneligibleTax: 0,
+      };
+      map.set(key, b);
+    }
+
+    if (b.partyName === 'Unidentified Supplier' && cleanParty !== 'Unidentified Supplier') {
+      b.partyName = cleanParty;
+    }
+
+    b.txCount++;
+    if (item.status === 'matched') b.matchedCount++;
+    else b.mismatchCount++;
+
+    if (item.tally) {
+      b.tallyTaxable = round2(b.tallyTaxable + item.tally.taxableValue);
+      b.tallyTax = round2(b.tallyTax + taxSum(item.tally));
+    }
+    if (item.portal2b) {
+      b.portal2bTaxable = round2(b.portal2bTaxable + item.portal2b.taxableValue);
+      b.portal2bTax = round2(b.portal2bTax + taxSum(item.portal2b));
+    }
+    if (item.table8a) {
+      if (item.status === 'ineligible_8a') {
+        b.table8aIneligibleTax = round2(b.table8aIneligibleTax + taxSum(item.table8a));
+      } else {
+        b.table8aEligibleTaxable = round2(b.table8aEligibleTaxable + item.table8a.taxableValue);
+        b.table8aEligibleTax = round2(b.table8aEligibleTax + taxSum(item.table8a));
+      }
+    }
+  }
+
+  const rows: VendorRecoSummaryItem[] = [];
+  let idx = 1;
+  for (const b of map.values()) {
+    const portalRefTaxable = b.portal2bTaxable !== 0 || b.portal2bTax !== 0 ? b.portal2bTaxable : b.table8aEligibleTaxable;
+    const portalRefTax = b.portal2bTaxable !== 0 || b.portal2bTax !== 0 ? b.portal2bTax : b.table8aEligibleTax;
+    const taxableDiff = round2(b.tallyTaxable - portalRefTaxable);
+    const taxDiff = round2(b.tallyTax - portalRefTax);
+
+    let status: VendorRecoSummaryItem['status'] = 'matched';
+    let actionNote = 'Supplier reconciled — ready for Table 8A/6B';
+
+    if (b.tallyTaxable === 0 && b.tallyTax === 0 && portalRefTaxable === 0 && b.table8aIneligibleTax > 0) {
+      status = 'ineligible_only';
+      actionNote = 'Ineligible / Sec 17(5) blocked in Table 8A; exclude from GSTR-9 Table 6B';
+    } else if (b.mismatchCount === 0 && Math.abs(taxableDiff) <= 1 && Math.abs(taxDiff) <= 1) {
+      status = 'matched';
+    } else if (taxDiff > 1 || (Math.abs(taxDiff) <= 1 && taxableDiff > 1)) {
+      status = 'excess_in_books';
+      actionNote =
+        b.gstin === 'Unregistered / Missing'
+          ? 'Unregistered / RCM or missing GSTIN — verify Table 4G / 6C–6D'
+          : 'Tally > Portal — follow up with supplier to file GSTR-1 or defer ITC';
+    } else if (taxDiff < -1 || (Math.abs(taxDiff) <= 1 && taxableDiff < -1)) {
+      status = 'missing_in_books';
+      actionNote = 'Portal > Tally — verify missing supplier invoice or unbooked Credit Note (CDNR)';
+    } else {
+      status = 'mismatch';
+      actionNote = 'Invoice-level discrepancy — review Transaction Mismatch Report';
+    }
+
+    rows.push({
+      id: `vendor-${idx++}`,
+      partyName: b.partyName,
+      gstin: b.gstin,
+      txCount: b.txCount,
+      matchedCount: b.matchedCount,
+      mismatchCount: b.mismatchCount,
+      tallyTaxable: b.tallyTaxable,
+      tallyTax: b.tallyTax,
+      portal2bTaxable: b.portal2bTaxable,
+      portal2bTax: b.portal2bTax,
+      table8aEligibleTaxable: b.table8aEligibleTaxable,
+      table8aEligibleTax: b.table8aEligibleTax,
+      table8aIneligibleTax: b.table8aIneligibleTax,
+      taxableDiff,
+      taxDiff,
+      status,
+      actionNote,
+    });
+  }
+
+  const order: Record<VendorRecoSummaryItem['status'], number> = {
+    excess_in_books: 0,
+    missing_in_books: 1,
+    mismatch: 2,
+    ineligible_only: 3,
+    matched: 4,
+  };
+
+  return rows.sort((a, b) => {
+    const o = order[a.status] - order[b.status];
+    if (o !== 0) return o;
+    return Math.abs(b.taxDiff) - Math.abs(a.taxDiff);
+  });
+}
+
+export function buildGstr9WorkingRows(
+  months: MonthlyGstRecord[],
+  gstr9System: Gstr9SystemSummary | null,
+  table8aRegister: Table8aRegisterSummary | null,
+): Gstr9WorkingRow[] {
+  const taxTotal = (b: TaxBreakdown) => round2(b.igst + b.cgst + b.sgst);
+  const annSales3b = sumAnnualField(months, (m) => m.salesGstr3b);
+  const annSales1 = sumAnnualField(months, (m) => m.salesGstr1);
+  const annSalesTally = sumAnnualField(months, (m) => m.salesTally);
+  const annRcmDecl = sumAnnualField(months, (m) => m.rcmDeclared3b);
+  const annRcmClaim = sumAnnualField(months, (m) => m.rcmClaimed3b);
+  const ann3bOtherItc = sumAnnualField(months, (m) => m.inwardGstr3bItc);
+  const ann2bB2b = sumAnnualField(months, (m) => m.inwardGstr2b);
+  const ann2bCdnr = sumAnnualField(months, (m) => m.creditNote2b);
+
+  const ann2bNet: TaxBreakdown = {
+    taxableValue: round2(ann2bB2b.sum.taxableValue - ann2bCdnr.sum.taxableValue),
+    igst: round2(ann2bB2b.sum.igst - ann2bCdnr.sum.igst),
+    cgst: round2(ann2bB2b.sum.cgst - ann2bCdnr.sum.cgst),
+    sgst: round2(ann2bB2b.sum.sgst - ann2bCdnr.sum.sgst),
+  };
+
+  const outwardSuggested = annSalesTally.hasData
+    ? annSalesTally.sum
+    : annSales1.hasData
+      ? annSales1.sum
+      : annSales3b.sum;
+  const outwardWithRcm = addBreakdowns(outwardSuggested, annRcmDecl.sum);
+
+  const total3bItc = addBreakdowns(ann3bOtherItc.sum, annRcmClaim.sum);
+  const table6aVal =
+    gstr9System && taxTotal(gstr9System.table6aItc3b) > 0 ? gstr9System.table6aItc3b : total3bItc;
+  const table6bVal = ann3bOtherItc.sum;
+  const table6cdVal = annRcmClaim.sum;
+  const table6jDiff: TaxBreakdown = {
+    taxableValue: 0,
+    igst: round2(table6aVal.igst - (table6bVal.igst + table6cdVal.igst)),
+    cgst: round2(table6aVal.cgst - (table6bVal.cgst + table6cdVal.cgst)),
+    sgst: round2(table6aVal.sgst - (table6bVal.sgst + table6cdVal.sgst)),
+  };
+
+  const table8aVal = table8aRegister
+    ? table8aRegister.netAvailable8a
+    : gstr9System && taxTotal(gstr9System.table8aAutoItc) > 0
+      ? gstr9System.table8aAutoItc
+      : ann2bNet;
+  const table8dDiff: TaxBreakdown = {
+    taxableValue: 0,
+    igst: round2(table8aVal.igst - table6bVal.igst),
+    cgst: round2(table8aVal.cgst - table6bVal.cgst),
+    sgst: round2(table8aVal.sgst - table6bVal.sgst),
+  };
+
+  const t10_11Diff: TaxBreakdown = {
+    taxableValue: round2(outwardSuggested.taxableValue - annSales3b.sum.taxableValue),
+    igst: round2(outwardSuggested.igst - annSales3b.sum.igst),
+    cgst: round2(outwardSuggested.cgst - annSales3b.sum.cgst),
+    sgst: round2(outwardSuggested.sgst - annSales3b.sum.sgst),
+  };
+
+  const sys4 = gstr9System ? taxTotal(gstr9System.table4Outward) : 0;
+  const sys5 = gstr9System ? round2(gstr9System.table5Exempt.taxableValue) : 0;
+  const sys6a = gstr9System ? taxTotal(gstr9System.table6aItc3b) : 0;
+  const sys8a = gstr9System ? taxTotal(gstr9System.table8aAutoItc) : 0;
+  const sys9Pay = gstr9System ? taxTotal(gstr9System.table9TaxPayable) : 0;
+  const sys9Paid = gstr9System
+    ? round2(taxTotal(gstr9System.table9TaxPaidCash) + taxTotal(gstr9System.table9TaxPaidItc))
+    : 0;
+
+  const makeWorking = (
+    tableNo: string,
+    part: string,
+    description: string,
+    sourceRef: string,
+    val: TaxBreakdown,
+    systemValueTax: number,
+    filingGuidance: string,
+  ): Gstr9WorkingRow => {
+    const tTax = taxTotal(val);
+    return {
+      tableNo,
+      part,
+      description,
+      sourceRef,
+      taxableValue: round2(val.taxableValue),
+      igst: round2(val.igst),
+      cgst: round2(val.cgst),
+      sgst: round2(val.sgst),
+      totalTax: tTax,
+      systemValueTax: round2(systemValueTax),
+      varianceTax: systemValueTax > 0 ? round2(tTax - systemValueTax) : 0,
+      filingGuidance,
+    };
+  };
+
+  const totalOutwardPayableTax = addBreakdowns(annSales3b.sum, annRcmDecl.sum);
+
+  return [
+    makeWorking(
+      '4A–4F / 4N',
+      'Part II',
+      'Outward Taxable Supplies (B2C, B2B, Exports, Advances net of CN/DN)',
+      annSalesTally.hasData ? 'Tally Sales / GSTR-1' : 'GSTR-1 / GSTR-3B',
+      outwardSuggested,
+      sys4,
+      'Report reconciled outward supplies per Books & GSTR-1; adjust next-FY amendments in Table 10/11.',
+    ),
+    makeWorking(
+      '4G',
+      'Part II',
+      'Inward Supplies liable to Reverse Charge (RCM Tax Payable)',
+      'GSTR-3B Table 3.1(d)',
+      annRcmDecl.sum,
+      0,
+      'Must match RCM tax paid in cash in Table 9 and claimed in Table 6C/6D.',
+    ),
+    makeWorking(
+      '4N (Total)',
+      'Part II',
+      'Total Supplies on which tax is payable (4A–4G)',
+      'Outward + RCM',
+      outwardWithRcm,
+      sys4,
+      sys4 > 0 && Math.abs(taxTotal(outwardWithRcm) - sys4) > 10
+        ? 'Diff vs System 4N — review RCM inclusion or outward turnover mismatch.'
+        : 'Aligned with System GSTR-9 Table 4N.',
+    ),
+    makeWorking(
+      '5M / 5N',
+      'Part II',
+      'Exempt, Nil-Rated, Non-GST & Total Turnover',
+      'GSTR-9 System 5M',
+      gstr9System ? gstr9System.table5Exempt : emptyBreakdown(),
+      sys5,
+      'Verify exempt/nil/non-GST turnover from Tally Sales Ledger before locking Table 5N.',
+    ),
+    makeWorking(
+      '6A',
+      'Part III',
+      'Total ITC Availed through FORM GSTR-3B (Auto-populated)',
+      'GSTR-3B Table 4(A)(3)+4(A)(5)',
+      table6aVal,
+      sys6a,
+      'Auto-populated from GSTR-3B; must equal sum of Tables 6B–6H (Table 6J = 0.00).',
+    ),
+    makeWorking(
+      '6B',
+      'Part III',
+      'Inward Supplies (Inputs / Capital Goods / Input Services, excl. RCM)',
+      'GSTR-3B Table 4(A)(5)',
+      table6bVal,
+      0,
+      'Split into Inputs, Capital Goods & Input Services from Tally Purchase Ledger.',
+    ),
+    makeWorking(
+      '6C / 6D',
+      'Part III',
+      'Inward Supplies liable to Reverse Charge (RCM ITC Claimed)',
+      'GSTR-3B Table 4(A)(3)',
+      table6cdVal,
+      0,
+      'Report Registered RCM in 6D and Unregistered RCM in 6C; verify paid in Cash.',
+    ),
+    makeWorking(
+      '6J',
+      'Part III',
+      'Difference: Table 6A minus (6B + 6C/6D)',
+      'Formula Check (6A - 6B - 6C/6D)',
+      table6jDiff,
+      0,
+      Math.abs(taxTotal(table6jDiff)) <= 1
+        ? 'Table 6J = ₹0.00 (Balanced — ready for portal).'
+        : 'Classify remaining Table 6A ITC across 6B–6H so Table 6J becomes ₹0.00.',
+    ),
+    makeWorking(
+      '7E / 7I',
+      'Part III',
+      'Ineligible / Blocked ITC under Sec 17(5) & Rules 37/42/43',
+      table8aRegister ? 'Table 8A Ineligible Rows' : 'Manual / 3B 4(B)',
+      table8aRegister ? table8aRegister.ineligible : emptyBreakdown(),
+      0,
+      'Only reverse in Table 7 if ineligible credit was initially availed in GSTR-3B 4(A).',
+    ),
+    makeWorking(
+      '8A',
+      'Part III',
+      'ITC as per GSTR-2A / Table 8A Register (Net Eligible)',
+      table8aRegister ? 'Table 8A Register Net' : 'GSTR-2B Net / System 8A',
+      table8aVal,
+      sys8a,
+      'Non-editable on portal; compare with 8B (Table 6B) in Table 8D.',
+    ),
+    makeWorking(
+      '8D',
+      'Part III',
+      'Table 8D Difference: 8A minus 8B (Unclaimed / Excess ITC)',
+      '8A Net minus Table 6B',
+      table8dDiff,
+      0,
+      taxTotal(table8dDiff) >= 0
+        ? 'Positive 8D: report next-FY claimed ITC in Table 8C and balance lapsed in 8E/8F.'
+        : 'Negative 8D (Claimed > 8A): audit excess ITC & reverse via DRC-03 if ineligible.',
+    ),
+    makeWorking(
+      '9 (Payable)',
+      'Part IV',
+      'Tax Payable as Declared in Returns (Output + RCM)',
+      'GSTR-3B 3.1(a)+3.1(d)',
+      totalOutwardPayableTax,
+      sys9Pay,
+      'Must match GSTR-9 Table 9 Tax Payable column.',
+    ),
+    makeWorking(
+      '9 (Paid)',
+      'Part IV',
+      'Total Tax Paid (Cash + ITC)',
+      gstr9System ? 'GSTR-9 System 9' : 'GSTR-3B Tax',
+      gstr9System
+        ? addBreakdowns(gstr9System.table9TaxPaidCash, gstr9System.table9TaxPaidItc)
+        : totalOutwardPayableTax,
+      sys9Paid,
+      'Any shortfall between Table 9 Payable and Paid requires DRC-03 cash payment.',
+    ),
+    makeWorking(
+      '10 / 11',
+      'Part V',
+      'Net Outward Differential (Books/GSTR-1 minus GSTR-3B)',
+      'Reconciled Differential',
+      t10_11Diff,
+      0,
+      Math.abs(taxTotal(t10_11Diff)) <= 10
+        ? 'No outward turnover/tax differential detected.'
+        : 'If declared in Apr–Nov next FY, report in Table 10/11; else pay via DRC-03.',
+    ),
+  ];
+}
+
+export function buildDrc03Checklist(
+  months: MonthlyGstRecord[],
+  gstr9System: Gstr9SystemSummary | null,
+  table8aRegister: Table8aRegisterSummary | null,
+  transactionMismatches: TransactionMismatchItem[],
+): Drc03ActionItem[] {
+  const taxTotal = (b: TaxBreakdown) => round2(b.igst + b.cgst + b.sgst);
+  const annSales3b = sumAnnualField(months, (m) => m.salesGstr3b);
+  const annSales1 = sumAnnualField(months, (m) => m.salesGstr1);
+  const annSalesTally = sumAnnualField(months, (m) => m.salesTally);
+  const ann3bItc = sumAnnualField(months, (m) => m.inwardGstr3bItc);
+  const annRcmDecl = sumAnnualField(months, (m) => m.rcmDeclared3b);
+  const annRcmClaim = sumAnnualField(months, (m) => m.rcmClaimed3b);
+  const ann2bB2b = sumAnnualField(months, (m) => m.inwardGstr2b);
+  const ann2bCdnr = sumAnnualField(months, (m) => m.creditNote2b);
+  const ann2bNetTax = round2(taxTotal(ann2bB2b.sum) - taxTotal(ann2bCdnr.sum));
+
+  const checks: Drc03ActionItem[] = [];
+
+  // 1. Output Tax Shortfall (GSTR-1 / Tally vs GSTR-3B)
+  const expectedOutTax = Math.max(
+    annSales1.hasData ? taxTotal(annSales1.sum) : 0,
+    annSalesTally.hasData ? taxTotal(annSalesTally.sum) : 0,
+  );
+  const filed3bOutTax = annSales3b.hasData ? taxTotal(annSales3b.sum) : 0;
+  if ((annSales1.hasData || annSalesTally.hasData) && annSales3b.hasData) {
+    const outShortfall = round2(expectedOutTax - filed3bOutTax);
+    checks.push({
+      id: 'drc03-outward',
+      category: 'Output Liability (Table 4 / 9)',
+      checkTitle: 'Outward Tax Shortfall (GSTR-1 / Books vs GSTR-3B 3.1a)',
+      severity: outShortfall > 10 ? 'critical' : Math.abs(outShortfall) > 10 ? 'minor' : 'match',
+      amountImpact: outShortfall,
+      statusLabel: outShortfall > 10 ? 'Potential DRC-03 Liability' : Math.abs(outShortfall) <= 10 ? 'Clear' : 'Excess in 3B',
+      recommendedAction:
+        outShortfall > 10
+          ? `₹${outShortfall.toLocaleString('en-IN')} outward tax unfiled in GSTR-3B: report in Table 10 (if paid next FY) or pay via DRC-03 with interest.`
+          : 'Outward tax declared in GSTR-3B covers GSTR-1 / Tally Sales.',
+    });
+  }
+
+  // 2. Excess ITC Availed (GSTR-3B 4A5 vs Table 8A / GSTR-2B Net)
+  const portalEligibleTax = table8aRegister
+    ? taxTotal(table8aRegister.netAvailable8a)
+    : gstr9System && taxTotal(gstr9System.table8aAutoItc) > 0
+      ? taxTotal(gstr9System.table8aAutoItc)
+      : ann2bNetTax;
+  const claimed4a5Tax = ann3bItc.hasData ? taxTotal(ann3bItc.sum) : 0;
+  if (claimed4a5Tax > 0 && portalEligibleTax > 0) {
+    const excessItc = round2(claimed4a5Tax - portalEligibleTax);
+    checks.push({
+      id: 'drc03-excess-itc',
+      category: 'ITC / Table 8D Check',
+      checkTitle: 'Excess ITC Claimed Check (GSTR-3B 4A5 vs Net Eligible 8A/2B)',
+      severity: excessItc > 10 ? 'critical' : 'match',
+      amountImpact: excessItc,
+      statusLabel: excessItc > 10 ? 'Reversal / DRC-03 Check' : 'Within Eligible 8A/2B',
+      recommendedAction:
+        excessItc > 10
+          ? `Claimed ITC exceeds Eligible 8A/2B by ₹${excessItc.toLocaleString('en-IN')}. Verify supplier filings or reverse ineligible excess via DRC-03.`
+          : `Eligible 8A/2B covers GSTR-3B ITC (buffer: ₹${Math.abs(excessItc).toLocaleString('en-IN')}).`,
+    });
+  }
+
+  // 3. RCM Liability & Claim Alignment
+  if (annRcmDecl.hasData || annRcmClaim.hasData) {
+    const rcmGap = round2(taxTotal(annRcmDecl.sum) - taxTotal(annRcmClaim.sum));
+    checks.push({
+      id: 'drc03-rcm',
+      category: 'Reverse Charge (Table 4G / 6C–6D)',
+      checkTitle: 'RCM Declared (3.1d) vs RCM ITC Claimed (4A3)',
+      severity: Math.abs(rcmGap) > 10 ? 'critical' : 'match',
+      amountImpact: rcmGap,
+      statusLabel: Math.abs(rcmGap) <= 10 ? 'Balanced' : rcmGap > 0 ? 'Unclaimed RCM' : 'Excess RCM ITC',
+      recommendedAction:
+        Math.abs(rcmGap) <= 10
+          ? 'RCM declared & paid in Cash matches RCM ITC claimed.'
+          : 'Reconcile RCM liability paid in Cash (Table 9) with eligible RCM ITC in Table 6C/6D.',
+    });
+  }
+
+  // 4. Table 9 Unpaid Liability
+  if (gstr9System) {
+    const t9Pay = taxTotal(gstr9System.table9TaxPayable);
+    const t9Paid = round2(taxTotal(gstr9System.table9TaxPaidCash) + taxTotal(gstr9System.table9TaxPaidItc));
+    const unpaid = round2(t9Pay - t9Paid);
+    checks.push({
+      id: 'drc03-t9',
+      category: 'Tax Payment (Table 9)',
+      checkTitle: 'GSTR-9 Table 9 Tax Payable vs Paid (Cash + ITC)',
+      severity: unpaid > 1 ? 'critical' : 'match',
+      amountImpact: unpaid,
+      statusLabel: unpaid > 1 ? 'Unpaid Tax' : 'Fully Paid',
+      recommendedAction:
+        unpaid > 1
+          ? `Shortfall of ₹${unpaid.toLocaleString('en-IN')} in Table 9; discharge via DRC-03 before filing.`
+          : 'Zero unpaid tax shortfall in GSTR-9 Table 9.',
+    });
+  }
+
+  // 5. Sec 17(5) / Ineligible ITC in Table 8A
+  if (table8aRegister && taxTotal(table8aRegister.ineligible) > 0) {
+    const inelTax = taxTotal(table8aRegister.ineligible);
+    checks.push({
+      id: 'drc03-17-5',
+      category: 'Blocked Credits (Table 7E / 8F)',
+      checkTitle: 'Ineligible / Sec 17(5) Rows Found in Table 8A Register',
+      severity: 'minor',
+      amountImpact: inelTax,
+      statusLabel: `${table8aRegister.ineligibleRows} Ineligible Row(s)`,
+      recommendedAction: `₹${inelTax.toLocaleString('en-IN')} marked Ineligible in 8A Register — confirm excluded from Table 6B (or reversed in Table 7E).`,
+    });
+  }
+
+  // 6. Invoice-Level Mismatch Follow-ups
+  const unlinkedTally = transactionMismatches.filter((t) => t.status === 'only_in_tally');
+  const unlinkedPortal = transactionMismatches.filter((t) => t.status === 'only_in_portal_2b');
+  if (unlinkedTally.length > 0 || unlinkedPortal.length > 0) {
+    const impact = round2(
+      unlinkedTally.reduce((a, t) => a + t.totalTaxDiff, 0) +
+        unlinkedPortal.reduce((a, t) => a + t.totalTaxDiff, 0),
+    );
+    checks.push({
+      id: 'drc03-tx',
+      category: 'Vendor / Invoice Audit',
+      checkTitle: 'Unreconciled Purchase Invoices & Credit Notes',
+      severity: 'minor',
+      amountImpact: impact,
+      statusLabel: `${unlinkedTally.length} Only Tally · ${unlinkedPortal.length} Only Portal`,
+      recommendedAction:
+        'Review Transaction Mismatch Report and Vendor-Wise 8A Reco for unregistered freight/expenses or unbooked CDNR credit notes.',
+    });
+  }
+
+  return checks;
+}
+
 export async function runGstExtractionPipeline(inputs: ExtractionInputs): Promise<{
   months: MonthlyGstRecord[];
   variances: VarianceFlag[];
@@ -3921,6 +4434,9 @@ export async function runGstExtractionPipeline(inputs: ExtractionInputs): Promis
   table8aRegister: Table8aRegisterSummary | null;
   gstr9RecoLines: Gstr9RecoLine[];
   transactionMismatches: TransactionMismatchItem[];
+  vendorRecoSummary: VendorRecoSummaryItem[];
+  gstr9WorkingRows: Gstr9WorkingRow[];
+  drc03Checklist: Drc03ActionItem[];
 }> {
   const sources: ParsedSourceInfo[] = [];
   const warnings: string[] = [];
@@ -4177,6 +4693,9 @@ export async function runGstExtractionPipeline(inputs: ExtractionInputs): Promis
     table8aItems,
     targetMonthSet,
   );
+  const vendorRecoSummary = buildVendorRecoSummary(transactionMismatches);
+  const gstr9WorkingRows = buildGstr9WorkingRows(months, gstr9System, table8aRegister);
+  const drc03Checklist = buildDrc03Checklist(months, gstr9System, table8aRegister, transactionMismatches);
 
   return {
     months,
@@ -4187,5 +4706,8 @@ export async function runGstExtractionPipeline(inputs: ExtractionInputs): Promis
     table8aRegister,
     gstr9RecoLines,
     transactionMismatches,
+    vendorRecoSummary,
+    gstr9WorkingRows,
+    drc03Checklist,
   };
 }

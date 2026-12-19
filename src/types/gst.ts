@@ -147,6 +147,51 @@ export interface TransactionMismatchItem {
   note: string;
 }
 
+export interface VendorRecoSummaryItem {
+  id: string;
+  partyName: string;
+  gstin: string;
+  txCount: number;
+  matchedCount: number;
+  mismatchCount: number;
+  tallyTaxable: number;
+  tallyTax: number;
+  portal2bTaxable: number;
+  portal2bTax: number;
+  table8aEligibleTaxable: number;
+  table8aEligibleTax: number;
+  table8aIneligibleTax: number;
+  taxableDiff: number;
+  taxDiff: number;
+  status: 'matched' | 'excess_in_books' | 'missing_in_books' | 'ineligible_only' | 'mismatch';
+  actionNote: string;
+}
+
+export interface Gstr9WorkingRow {
+  tableNo: string;
+  part: string;
+  description: string;
+  sourceRef: string;
+  taxableValue: number;
+  igst: number;
+  cgst: number;
+  sgst: number;
+  totalTax: number;
+  systemValueTax: number;
+  varianceTax: number;
+  filingGuidance: string;
+}
+
+export interface Drc03ActionItem {
+  id: string;
+  category: string;
+  checkTitle: string;
+  severity: VarianceSeverity;
+  amountImpact: number;
+  statusLabel: string;
+  recommendedAction: string;
+}
+
 export interface ReconciliationResponse {
   targetScope: string;
   usedUploadedTemplate: boolean;
@@ -160,8 +205,12 @@ export interface ReconciliationResponse {
   gstr9RecoLines?: Gstr9RecoLine[];
   gstr9SheetName?: string;
   transactionMismatches?: TransactionMismatchItem[];
+  vendorRecoSummary?: VendorRecoSummaryItem[];
+  gstr9WorkingRows?: Gstr9WorkingRow[];
+  drc03Checklist?: Drc03ActionItem[];
   varianceSheetName?: string;
   transactionSheetName?: string;
+  generatedSheets?: string[];
   workbookBase64?: string;
   downloadId: string;
   outputFileName: string;

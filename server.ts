@@ -10,7 +10,13 @@ import {
   createBlankComparisonTemplateBuffer,
   populateComparisonWorkbook,
 } from './server/excelBuilder.ts';
-import { buildGstr9RecoLines, runGstExtractionPipeline } from './server/gstExtractor.ts';
+import {
+  buildDrc03Checklist,
+  buildGstr9RecoLines,
+  buildGstr9WorkingRows,
+  buildVendorRecoSummary,
+  runGstExtractionPipeline,
+} from './server/gstExtractor.ts';
 import {
   generateSampleGstr1Pdf,
   generateSampleGstr2bExcel,
@@ -21,14 +27,17 @@ import {
   generateSampleTallySalesExcel,
 } from './server/sampleGenerator.ts';
 import type {
+  Drc03ActionItem,
   Gstr9RecoLine,
   Gstr9SystemSummary,
+  Gstr9WorkingRow,
   MonthlyGstRecord,
   ParsedSourceInfo,
   ReconciliationResponse,
   Table8aRegisterSummary,
   TransactionMismatchItem,
   VarianceFlag,
+  VendorRecoSummaryItem,
 } from './src/types/gst.ts';
 
 const __filename = typeof import.meta?.url === 'string' ? fileURLToPath(import.meta.url) : '';
@@ -219,6 +228,9 @@ export async function startServer(options: StartServerOptions = {}): Promise<{
           gstr9RecoLines: extraction.gstr9RecoLines,
           variances: extraction.variances,
           transactionMismatches: extraction.transactionMismatches,
+          vendorRecoSummary: extraction.vendorRecoSummary,
+          gstr9WorkingRows: extraction.gstr9WorkingRows,
+          drc03Checklist: extraction.drc03Checklist,
         },
       );
 
@@ -249,6 +261,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<{
         gstr9SheetName: wbResult.gstr9SheetName,
         varianceSheetName: wbResult.varianceSheetName,
         transactionSheetName: wbResult.transactionSheetName,
+        generatedSheets: wbResult.generatedSheets,
         months: extraction.months,
         variances: extraction.variances,
         sources,
@@ -257,6 +270,9 @@ export async function startServer(options: StartServerOptions = {}): Promise<{
         table8aRegister: extraction.table8aRegister,
         gstr9RecoLines: extraction.gstr9RecoLines,
         transactionMismatches: extraction.transactionMismatches,
+        vendorRecoSummary: extraction.vendorRecoSummary,
+        gstr9WorkingRows: extraction.gstr9WorkingRows,
+        drc03Checklist: extraction.drc03Checklist,
         workbookBase64:
           wbResult.buffer.length <= 2 * 1024 * 1024 ? wbResult.buffer.toString('base64') : undefined,
         downloadId,
@@ -290,11 +306,19 @@ export async function startServer(options: StartServerOptions = {}): Promise<{
       const table8aRegister = parseOpt<Table8aRegisterSummary | null>(req.body?.table8aRegister) ?? null;
       const rawRecoLines = parseOpt<Gstr9RecoLine[]>(req.body?.gstr9RecoLines);
       const variances = parseOpt<VarianceFlag[]>(req.body?.variances);
-      const transactionMismatches = parseOpt<TransactionMismatchItem[]>(req.body?.transactionMismatches);
+      const transactionMismatches = parseOpt<TransactionMismatchItem[]>(req.body?.transactionMismatches) ?? [];
       const gstr9RecoLines =
         gstr9System || table8aRegister || (rawRecoLines && rawRecoLines.length > 0)
           ? buildGstr9RecoLines(months, gstr9System, table8aRegister)
           : undefined;
+      const vendorRecoSummary: VendorRecoSummaryItem[] = buildVendorRecoSummary(transactionMismatches);
+      const gstr9WorkingRows: Gstr9WorkingRow[] = buildGstr9WorkingRows(months, gstr9System, table8aRegister);
+      const drc03Checklist: Drc03ActionItem[] = buildDrc03Checklist(
+        months,
+        gstr9System,
+        table8aRegister,
+        transactionMismatches,
+      );
 
       if (!Array.isArray(months) || months.length === 0) {
         return res.status(400).json({ error: 'No monthly reconciliation records supplied for export.' });
@@ -304,7 +328,16 @@ export async function startServer(options: StartServerOptions = {}): Promise<{
         months,
         req.file?.buffer,
         req.file?.originalname,
-        { gstr9System, table8aRegister, gstr9RecoLines, variances, transactionMismatches },
+        {
+          gstr9System,
+          table8aRegister,
+          gstr9RecoLines,
+          variances,
+          transactionMismatches,
+          vendorRecoSummary,
+          gstr9WorkingRows,
+          drc03Checklist,
+        },
       );
       const outputFileName = req.file?.originalname
         ? req.file.originalname.replace(/\.(xlsx|xls)$/i, '') + ' - Updated.xlsx'

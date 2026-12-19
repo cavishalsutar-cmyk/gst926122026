@@ -912,6 +912,10 @@ export default function App() {
               gstr9System={result.gstr9System}
               table8aRegister={result.table8aRegister}
               gstr9RecoLines={result.gstr9RecoLines}
+              gstr9WorkingRows={result.gstr9WorkingRows}
+              vendorRecoSummary={result.vendorRecoSummary}
+              drc03Checklist={result.drc03Checklist}
+              generatedSheets={result.generatedSheets}
               gstr9SheetName={result.gstr9SheetName}
             />
           </>
