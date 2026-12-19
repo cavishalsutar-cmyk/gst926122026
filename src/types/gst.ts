@@ -103,6 +103,50 @@ export interface Gstr9RecoLine {
   suggestedFilingAction: string;
 }
 
+export type TransactionMismatchStatus =
+  | 'matched'
+  | 'value_mismatch'
+  | 'only_in_tally'
+  | 'only_in_portal_2b'
+  | 'only_in_table_8a'
+  | 'ineligible_8a';
+
+export interface TransactionSourceRef {
+  docNo: string;
+  date: string;
+  partyName: string;
+  gstin?: string;
+  voucherType?: string;
+  eligibility?: string;
+  taxableValue: number;
+  igst: number;
+  cgst: number;
+  sgst: number;
+  totalTax: number;
+}
+
+export interface TransactionMismatchItem {
+  id: string;
+  domain: 'purchase_itc' | 'sales';
+  monthKey: string;
+  monthLabel: string;
+  status: TransactionMismatchStatus;
+  partyName: string;
+  gstin: string;
+  tallyDocNo: string;
+  portal2bDocNo: string;
+  table8aDocNo: string;
+  tally: TaxBreakdown | null;
+  portal2b: TaxBreakdown | null;
+  table8a: TaxBreakdown | null;
+  taxableDiff: number;
+  igstDiff: number;
+  cgstDiff: number;
+  sgstDiff: number;
+  totalTaxDiff: number;
+  note: string;
+}
+
 export interface ReconciliationResponse {
   targetScope: string;
   usedUploadedTemplate: boolean;
@@ -115,6 +159,9 @@ export interface ReconciliationResponse {
   table8aRegister?: Table8aRegisterSummary | null;
   gstr9RecoLines?: Gstr9RecoLine[];
   gstr9SheetName?: string;
+  transactionMismatches?: TransactionMismatchItem[];
+  varianceSheetName?: string;
+  transactionSheetName?: string;
   workbookBase64?: string;
   downloadId: string;
   outputFileName: string;

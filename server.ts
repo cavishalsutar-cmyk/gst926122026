@@ -27,6 +27,8 @@ import type {
   ParsedSourceInfo,
   ReconciliationResponse,
   Table8aRegisterSummary,
+  TransactionMismatchItem,
+  VarianceFlag,
 } from './src/types/gst.ts';
 
 const __filename = typeof import.meta?.url === 'string' ? fileURLToPath(import.meta.url) : '';
@@ -215,6 +217,8 @@ export async function startServer(options: StartServerOptions = {}): Promise<{
           gstr9System: extraction.gstr9System,
           table8aRegister: extraction.table8aRegister,
           gstr9RecoLines: extraction.gstr9RecoLines,
+          variances: extraction.variances,
+          transactionMismatches: extraction.transactionMismatches,
         },
       );
 
@@ -243,6 +247,8 @@ export async function startServer(options: StartServerOptions = {}): Promise<{
         usedUploadedTemplate: wbResult.usedUploadedTemplate,
         templateSheetName: wbResult.sheetName,
         gstr9SheetName: wbResult.gstr9SheetName,
+        varianceSheetName: wbResult.varianceSheetName,
+        transactionSheetName: wbResult.transactionSheetName,
         months: extraction.months,
         variances: extraction.variances,
         sources,
@@ -250,6 +256,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<{
         gstr9System: extraction.gstr9System,
         table8aRegister: extraction.table8aRegister,
         gstr9RecoLines: extraction.gstr9RecoLines,
+        transactionMismatches: extraction.transactionMismatches,
         workbookBase64:
           wbResult.buffer.length <= 2 * 1024 * 1024 ? wbResult.buffer.toString('base64') : undefined,
         downloadId,
@@ -282,6 +289,8 @@ export async function startServer(options: StartServerOptions = {}): Promise<{
       const gstr9System = parseOpt<Gstr9SystemSummary | null>(req.body?.gstr9System) ?? null;
       const table8aRegister = parseOpt<Table8aRegisterSummary | null>(req.body?.table8aRegister) ?? null;
       const rawRecoLines = parseOpt<Gstr9RecoLine[]>(req.body?.gstr9RecoLines);
+      const variances = parseOpt<VarianceFlag[]>(req.body?.variances);
+      const transactionMismatches = parseOpt<TransactionMismatchItem[]>(req.body?.transactionMismatches);
       const gstr9RecoLines =
         gstr9System || table8aRegister || (rawRecoLines && rawRecoLines.length > 0)
           ? buildGstr9RecoLines(months, gstr9System, table8aRegister)
@@ -295,7 +304,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<{
         months,
         req.file?.buffer,
         req.file?.originalname,
-        { gstr9System, table8aRegister, gstr9RecoLines },
+        { gstr9System, table8aRegister, gstr9RecoLines, variances, transactionMismatches },
       );
       const outputFileName = req.file?.originalname
         ? req.file.originalname.replace(/\.(xlsx|xls)$/i, '') + ' - Updated.xlsx'

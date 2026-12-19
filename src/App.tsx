@@ -2,6 +2,7 @@ import { AlertCircle, CheckCircle2, Download, FileCheck2, KeyRound, Loader2, Pla
 import React, { useEffect, useMemo, useState } from 'react';
 import { Gstr9Summary } from './components/Gstr9Summary';
 import { SummaryTables } from './components/SummaryTables';
+import { TransactionMismatchTable } from './components/TransactionMismatchTable';
 import { UploadSlot } from './components/UploadSlot';
 import { VarianceTable } from './components/VarianceTable';
 import type { MonthlyGstRecord, ParsedSourceInfo, ReconciliationResponse, TaxBreakdown } from './types/gst';
@@ -412,6 +413,12 @@ export default function App() {
       if (result.gstr9RecoLines) {
         formData.append('gstr9RecoLines', JSON.stringify(result.gstr9RecoLines));
       }
+      if (result.variances) {
+        formData.append('variances', JSON.stringify(result.variances));
+      }
+      if (result.transactionMismatches) {
+        formData.append('transactionMismatches', JSON.stringify(result.transactionMismatches));
+      }
       if (comparisonTemplate[0]) {
         formData.append('comparisonTemplate', comparisonTemplate[0]);
       }
@@ -452,6 +459,9 @@ export default function App() {
             </a>
             <a href="#variances" className="hover:text-slate-900 transition-colors whitespace-nowrap shrink-0">
               Variance Audit
+            </a>
+            <a href="#transactions" className="hover:text-slate-900 transition-colors whitespace-nowrap shrink-0">
+              Tx Mismatches
             </a>
             <a href="#gstr9" className="hover:text-slate-900 transition-colors whitespace-nowrap shrink-0">
               GSTR-9 & 8A Reco
@@ -696,7 +706,10 @@ export default function App() {
                   Comparison Sheet Ready: {result.outputFileName}
                 </p>
                 <p className="text-xs text-slate-600 mt-0.5">
-                  Populated {result.months.length} month{result.months.length === 1 ? '' : 's'} on sheet "{result.templateSheetName}" · Formulas in Columns G, N, and Q–U preserved
+                  Populated {result.months.length} month{result.months.length === 1 ? '' : 's'} on "{result.templateSheetName}"
+                  {result.varianceSheetName ? ` + "${result.varianceSheetName}"` : ''}
+                  {result.transactionSheetName ? ` + "${result.transactionSheetName}"` : ''}
+                  {result.gstr9SheetName ? ` + "${result.gstr9SheetName}"` : ''} · Totals & Differences calculated
                 </p>
               </div>
               <div className="flex items-center gap-3 shrink-0">
@@ -887,6 +900,12 @@ export default function App() {
               </div>
               <VarianceTable variances={result.variances} />
             </section>
+
+            {/* Individual Transaction Mismatch Report */}
+            <TransactionMismatchTable
+              items={result.transactionMismatches}
+              transactionSheetName={result.transactionSheetName}
+            />
 
             {/* GSTR-9 Annual Return & Table 8A Reco Section */}
             <Gstr9Summary

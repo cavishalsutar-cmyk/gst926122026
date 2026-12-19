@@ -8,6 +8,7 @@ import type {
   ParsedSourceInfo,
   Table8aRegisterSummary,
   TaxBreakdown,
+  TransactionMismatchItem,
   VarianceFlag,
   VarianceSeverity,
 } from '../src/types/gst.ts';
@@ -1538,24 +1539,116 @@ function isTotalOrColumnNumberRow(row: unknown[]): boolean {
   );
 }
 
+export interface ExtractedInvoiceRow {
+  monthKey: string;
+  docNo: string;
+  date: string;
+  partyName: string;
+  gstin: string;
+  voucherType?: string;
+  isCreditNote: boolean;
+  isIneligible?: boolean;
+  taxableValue: number;
+  igst: number;
+  cgst: number;
+  sgst: number;
+}
+
+function findPortalMetadataCols(rows: unknown[][], headerRowIdx: number): {
+  gstinCol: number;
+  partyCol: number;
+  docNoCol: number;
+  dateCol: number;
+} {
+  let gstinCol = -1;
+  let partyCol = -1;
+  let docNoCol = -1;
+  let dateCol = -1;
+  for (let r = Math.max(0, headerRowIdx - 1); r <= Math.min(rows.length - 1, headerRowIdx + 1); r++) {
+    const row = rows[r] || [];
+    for (let c = 0; c < row.length; c++) {
+      const cell = normalizeHeaderCell(row[c]);
+      if (!cell || cell.length > 60) continue;
+      if (gstinCol === -1 && (cell.includes('gstin') || cell.includes('uin'))) gstinCol = c;
+      if (
+        partyCol === -1 &&
+        (cell.includes('trade/legal') ||
+          cell.includes('legal name') ||
+          cell.includes('supplier name') ||
+          cell.includes('party') ||
+          cell.includes('particular'))
+      ) {
+        partyCol = c;
+      }
+      if (
+        docNoCol === -1 &&
+        (cell.includes('invoice number') ||
+          cell.includes('invoice no') ||
+          cell.includes('note number') ||
+          cell.includes('note no') ||
+          cell.includes('doc no') ||
+          cell.includes('document no') ||
+          cell.includes('voucher no') ||
+          cell.includes('vch no'))
+      ) {
+        docNoCol = c;
+      }
+      if (
+        dateCol === -1 &&
+        (cell === 'date' ||
+          cell.includes('invoice date') ||
+          cell.includes('note date') ||
+          cell.includes('doc date') ||
+          cell.includes('voucher date'))
+      ) {
+        dateCol = c;
+      }
+    }
+  }
+  return { gstinCol, partyCol, docNoCol, dateCol };
+}
+
+function formatExcelDateScalar(raw: unknown): string {
+  if (raw === null || raw === undefined) return '';
+  if (raw instanceof Date && !Number.isNaN(raw.getTime())) {
+    const dd = String(raw.getUTCDate()).padStart(2, '0');
+    const mm = String(raw.getUTCMonth() + 1).padStart(2, '0');
+    const yy = raw.getUTCFullYear();
+    return `${dd}-${mm}-${yy}`;
+  }
+  if (typeof raw === 'number' && raw > 25000 && raw < 80000) {
+    const utcDate = new Date(Date.UTC(1899, 11, 30) + Math.floor(raw) * 86400000);
+    if (!Number.isNaN(utcDate.getTime())) {
+      const dd = String(utcDate.getUTCDate()).padStart(2, '0');
+      const mm = String(utcDate.getUTCMonth() + 1).padStart(2, '0');
+      return `${dd}-${mm}-${utcDate.getUTCFullYear()}`;
+    }
+  }
+  return String(raw).trim();
+}
+
 function sumGstr2bSheet(
   sheet: XLSX.WorkSheet | null,
   fallbackMonthKey?: string,
   fileName?: string,
   sheetName?: string,
-): { totalsByMonth: Map<string, TaxBreakdown>; rowCount: number; headerFound: boolean } {
+  isCreditNoteSheet = false,
+): { totalsByMonth: Map<string, TaxBreakdown>; rowCount: number; headerFound: boolean; items: ExtractedInvoiceRow[] } {
   const totalsByMonth = new Map<string, TaxBreakdown>();
-  if (!sheet) return { totalsByMonth, rowCount: 0, headerFound: false };
+  const items: ExtractedInvoiceRow[] = [];
+  if (!sheet) return { totalsByMonth, rowCount: 0, headerFound: false, items };
 
   const rows = XLSX.utils.sheet_to_json<unknown[]>(sheet, { header: 1, raw: true, defval: '' });
   if (rows.length <= 1) {
-    return { totalsByMonth, rowCount: 0, headerFound: false };
+    return { totalsByMonth, rowCount: 0, headerFound: false, items };
   }
 
   const { headerRowIdx, taxableCol, igstCol, cgstCol, sgstCol, periodCol } = findGstr2bHeaderAndCols(rows);
   if (taxableCol === -1 && igstCol === -1 && cgstCol === -1 && sgstCol === -1) {
-    return { totalsByMonth, rowCount: 0, headerFound: false };
+    return { totalsByMonth, rowCount: 0, headerFound: false, items };
   }
+
+  const { gstinCol, partyCol, docNoCol, dateCol } = findPortalMetadataCols(rows, headerRowIdx);
 
   // Start scanning right after the detected header row; blank rows, subheaders, and (1)/(2)/... rows are skipped safely below.
   const startRow = Math.max(1, headerRowIdx + 1);
@@ -1585,14 +1678,38 @@ function sumGstr2bSheet(
       if (parsedCellMonth) {
         rowMonth = adjustIndianFyMonthKey(parsedCellMonth, { fileName, fallbackMonthKey });
       }
+    } else if (
+      !sheetPeriod.monthKey &&
+      !fallbackMonthKey &&
+      dateCol >= 0 &&
+      row[dateCol] !== '' &&
+      row[dateCol] !== null &&
+      row[dateCol] !== undefined
+    ) {
+      const parsedDateMonth = normalizeMonthKey(row[dateCol], activeFy);
+      if (parsedDateMonth) {
+        rowMonth = adjustIndianFyMonthKey(parsedDateMonth, { fileName, fallbackMonthKey });
+      }
     }
 
     const prev = totalsByMonth.get(rowMonth) ?? emptyBreakdown();
     totalsByMonth.set(rowMonth, addBreakdowns(prev, { taxableValue: taxable, igst, cgst, sgst }));
+    items.push({
+      monthKey: rowMonth,
+      docNo: docNoCol >= 0 ? String(row[docNoCol] ?? '').trim() : '',
+      date: dateCol >= 0 ? formatExcelDateScalar(row[dateCol]) : '',
+      partyName: partyCol >= 0 ? String(row[partyCol] ?? '').trim() : '',
+      gstin: gstinCol >= 0 ? String(row[gstinCol] ?? '').trim().toUpperCase() : '',
+      isCreditNote: isCreditNoteSheet,
+      taxableValue: round2(taxable),
+      igst: round2(igst),
+      cgst: round2(cgst),
+      sgst: round2(sgst),
+    });
     rowCount++;
   }
 
-  return { totalsByMonth, rowCount, headerFound: true };
+  return { totalsByMonth, rowCount, headerFound: true, items };
 }
 
 function tryGstr2bItcAvailableSummary(
@@ -1637,6 +1754,8 @@ export interface Gstr2bExtraction {
   b2bRows: number;
   cdnrRows: number;
   detectedMonths: string[];
+  b2bItems?: ExtractedInvoiceRow[];
+  cdnrItems?: ExtractedInvoiceRow[];
 }
 
 export async function extractGstr2bFile(
@@ -1792,8 +1911,8 @@ export async function extractGstr2bFile(
       });
   const cdnrSheet = cdnrSheetName ? workbook.Sheets[cdnrSheetName] : null;
 
-  let b2bRes = sumGstr2bSheet(b2bSheet, readmePeriod, fileName, b2bSheetName);
-  const cdnrRes = sumGstr2bSheet(cdnrSheet, readmePeriod, fileName, cdnrSheetName);
+  let b2bRes = sumGstr2bSheet(b2bSheet, readmePeriod, fileName, b2bSheetName, false);
+  const cdnrRes = sumGstr2bSheet(cdnrSheet, readmePeriod, fileName, cdnrSheetName, true);
 
   // If no B2B sheet/headers found at all, check "ITC Available" summary sheet
   if (!b2bRes.headerFound && b2bRes.rowCount === 0) {
@@ -1806,7 +1925,7 @@ export async function extractGstr2bFile(
         itcAvailName,
       );
       if (itcRes.rowCount > 0) {
-        b2bRes = { ...itcRes, headerFound: true };
+        b2bRes = { ...itcRes, headerFound: true, items: [] };
       }
     }
   }
@@ -1822,6 +1941,8 @@ export async function extractGstr2bFile(
     b2bRows: b2bRes.rowCount,
     cdnrRows: cdnrRes.rowCount,
     detectedMonths: Array.from(monthSet).sort(),
+    b2bItems: isCdnrCsv ? [] : b2bRes.items,
+    cdnrItems: isCdnrCsv ? b2bRes.items : cdnrRes.items,
   };
 }
 
@@ -1830,6 +1951,7 @@ export interface TallyRegisterExtraction {
   rowCount: number;
   sheetName: string;
   detectedMonths: string[];
+  items?: ExtractedInvoiceRow[];
 }
 
 type TallyColKind =
@@ -1977,7 +2099,7 @@ function extractTallySheet(
   registerType: 'sales' | 'purchase',
   fileName: string,
   date1904: boolean,
-): { totalsByMonth: Map<string, TaxBreakdown>; rowCount: number } | null {
+): { totalsByMonth: Map<string, TaxBreakdown>; rowCount: number; items: ExtractedInvoiceRow[] } | null {
   const rows = XLSX.utils.sheet_to_json<unknown[]>(sheet, { header: 1, raw: true, defval: '' });
   if (rows.length <= 1) return null;
 
@@ -2073,6 +2195,20 @@ function extractTallySheet(
       : effectiveHeaderRow.findIndex(isDateHeader);
   const particularsCol = effectiveHeaderRow.findIndex((c) => c.includes('particular') || c.includes('party'));
   const vchTypeCol = effectiveHeaderRow.findIndex((c) => c.includes('voucher type') || c.includes('vch type'));
+  const supplierInvCol = effectiveHeaderRow.findIndex(
+    (c) =>
+      c.includes('supplier inv') ||
+      c.includes('supplier invoice') ||
+      c.includes('bill no') ||
+      c.includes('invoice no') ||
+      c.includes('ref no') ||
+      c.includes('reference'),
+  );
+  const vchNoCol = effectiveHeaderRow.findIndex(
+    (c) => c.includes('voucher no') || c.includes('vch no') || c.includes('voucher number') || c.includes('vch. no'),
+  );
+  const docNoCol = supplierInvCol >= 0 ? supplierInvCol : vchNoCol;
+  const gstinCol = effectiveHeaderRow.findIndex((c) => c.includes('gstin') || c.includes('uin'));
 
   const igstCols: number[] = [];
   const cgstCols: number[] = [];
@@ -2165,6 +2301,7 @@ function extractTallySheet(
     (debitCol >= 0 || creditCol >= 0);
 
   const totalsByMonth = new Map<string, TaxBreakdown>();
+  const items: ExtractedInvoiceRow[] = [];
   let rowCount = 0;
   let currentVerticalMonth: string | null = null;
 
@@ -2239,10 +2376,27 @@ function extractTallySheet(
 
     const prev = totalsByMonth.get(monthKey) ?? emptyBreakdown();
     totalsByMonth.set(monthKey, addBreakdowns(prev, { taxableValue: taxable, igst, cgst, sgst }));
+    const vType = vchTypeCol >= 0 ? String(row[vchTypeCol] ?? '').trim() : '';
+    const vTypeLower = vType.toLowerCase();
+    const fallbackVchNo = vchNoCol >= 0 ? String(row[vchNoCol] ?? '').trim() : '';
+    const primaryDocNo = docNoCol >= 0 ? String(row[docNoCol] ?? '').trim() || fallbackVchNo : fallbackVchNo;
+    items.push({
+      monthKey,
+      docNo: primaryDocNo,
+      date: dateCol >= 0 ? formatExcelDateScalar(row[dateCol]) : '',
+      partyName: particularsCol >= 0 ? String(row[particularsCol] ?? '').trim() : '',
+      gstin: gstinCol >= 0 ? String(row[gstinCol] ?? '').trim().toUpperCase() : '',
+      voucherType: vType || undefined,
+      isCreditNote: vTypeLower.includes('credit note') || vTypeLower.includes('debit note') || taxable < 0,
+      taxableValue: round2(taxable),
+      igst: round2(igst),
+      cgst: round2(cgst),
+      sgst: round2(sgst),
+    });
     rowCount++;
   }
 
-  return { totalsByMonth, rowCount };
+  return { totalsByMonth, rowCount, items };
 }
 
 export async function extractTallyFile(
@@ -2334,6 +2488,7 @@ export async function extractTallyFile(
         rowCount: res.rowCount,
         sheetName: exactSheetName,
         detectedMonths: Array.from(res.totalsByMonth.keys()).sort(),
+        items: res.items,
       };
     }
   }
@@ -2346,6 +2501,7 @@ export async function extractTallyFile(
   const sheetsToScan = candidateSheetNames.length > 0 ? candidateSheetNames : workbook.SheetNames;
 
   const combinedTotals = new Map<string, TaxBreakdown>();
+  const combinedItems: ExtractedInvoiceRow[] = [];
   let totalRows = 0;
   const parsedSheetNames: string[] = [];
 
@@ -2354,6 +2510,7 @@ export async function extractTallyFile(
     if (res && res.rowCount > 0) {
       parsedSheetNames.push(name);
       totalRows += res.rowCount;
+      combinedItems.push(...res.items);
       for (const [m, val] of res.totalsByMonth.entries()) {
         combinedTotals.set(m, addBreakdowns(combinedTotals.get(m) ?? emptyBreakdown(), val));
       }
@@ -2366,6 +2523,7 @@ export async function extractTallyFile(
       rowCount: totalRows,
       sheetName: parsedSheetNames.join(', '),
       detectedMonths: Array.from(combinedTotals.keys()).sort(),
+      items: combinedItems,
     };
   }
 
@@ -2556,11 +2714,15 @@ function mergeTable8aRegisters(a: Table8aRegisterSummary, b: Table8aRegisterSumm
   };
 }
 
+export interface Table8aExtractionResult extends Table8aRegisterSummary {
+  items?: ExtractedInvoiceRow[];
+}
+
 export async function extractTable8aFile(
   buffer: Buffer,
   fileName: string,
   mimeType?: string,
-): Promise<Table8aRegisterSummary> {
+): Promise<Table8aExtractionResult> {
   const format = detectFileFormat(fileName, mimeType);
   if (format === 'pdf') {
     const pdfLines = await extractPdfTextLines(buffer);
@@ -2724,6 +2886,7 @@ export async function extractTable8aFile(
   let eligibleRows = 0;
   let ineligibleRows = 0;
   const sheetBreakdown: Table8aRegisterSummary['sheetBreakdown'] = [];
+  const items: ExtractedInvoiceRow[] = [];
 
   for (const sheetName of workbook.SheetNames) {
     const lowerSheet = sheetName.trim().toLowerCase();
@@ -2742,8 +2905,14 @@ export async function extractTable8aFile(
     });
     if (rows.length <= 1) continue;
 
-    const { headerRowIdx, taxableCol, igstCol, cgstCol, sgstCol } = findGstr2bHeaderAndCols(rows);
+    const { headerRowIdx, taxableCol, igstCol, cgstCol, sgstCol, periodCol } = findGstr2bHeaderAndCols(rows);
     if (taxableCol === -1 && igstCol === -1 && cgstCol === -1 && sgstCol === -1) continue;
+
+    const { gstinCol, partyCol, docNoCol, dateCol } = findPortalMetadataCols(rows, headerRowIdx);
+    const sheetPeriod = extractPeriodFromRows(rows, Math.max(1, headerRowIdx + 1), sheetName, fileName);
+    const activeFy = sheetPeriod.fy ?? DEFAULT_FY_2025_26;
+    const defaultSheetMonth =
+      sheetPeriod.monthKey || extractMonthFromFileName(fileName, activeFy) || '2025-04';
 
     // Detect optional Eligibility / ITC Availability and Note Type columns
     let eligibilityCol = -1;
@@ -2811,6 +2980,29 @@ export async function extractTable8aFile(
         eligibleRows++;
       }
 
+      let rowMonth = defaultSheetMonth;
+      if (periodCol >= 0 && row[periodCol] !== '' && row[periodCol] !== null && row[periodCol] !== undefined) {
+        const parsedCellMonth = normalizeMonthKey(row[periodCol], activeFy);
+        if (parsedCellMonth) rowMonth = adjustIndianFyMonthKey(parsedCellMonth, { fileName });
+      } else if (dateCol >= 0 && row[dateCol] !== '' && row[dateCol] !== null && row[dateCol] !== undefined) {
+        const parsedDateMonth = normalizeMonthKey(row[dateCol], activeFy);
+        if (parsedDateMonth) rowMonth = adjustIndianFyMonthKey(parsedDateMonth, { fileName });
+      }
+
+      items.push({
+        monthKey: rowMonth,
+        docNo: docNoCol >= 0 ? String(row[docNoCol] ?? '').trim() : '',
+        date: dateCol >= 0 ? formatExcelDateScalar(row[dateCol]) : '',
+        partyName: partyCol >= 0 ? String(row[partyCol] ?? '').trim() : '',
+        gstin: gstinCol >= 0 ? String(row[gstinCol] ?? '').trim().toUpperCase() : '',
+        isCreditNote: isCreditNoteRow,
+        isIneligible,
+        taxableValue: round2(taxable),
+        igst: round2(igst),
+        cgst: round2(cgst),
+        sgst: round2(sgst),
+      });
+
       rowCount++;
       sheetRows++;
       const sign = isCreditNoteRow && !isIneligible ? -1 : 1;
@@ -2842,6 +3034,7 @@ export async function extractTable8aFile(
     eligibleRows,
     ineligibleRows,
     sheetBreakdown,
+    items,
   };
 }
 
@@ -3358,6 +3551,367 @@ async function mapWithConcurrency<T, R>(
   return results;
 }
 
+function normDocToken(s: string): string {
+  return s.toUpperCase().replace(/[^A-Z0-9]/g, '');
+}
+
+function partyWords(s: string): string[] {
+  const stop = new Set(['pvt', 'ltd', 'private', 'limited', 'llp', 'co', 'inc', 'and', 'the', 'works', 'india', 'enterprises', 'traders', 'associates']);
+  return s
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .split(/\s+/)
+    .filter((w) => w.length >= 2 && !stop.has(w));
+}
+
+function partiesMatch(a: string, b: string): boolean {
+  const wa = partyWords(a);
+  const wb = partyWords(b);
+  if (wa.length === 0 || wb.length === 0) return false;
+  if (wa[0] === wb[0]) return true;
+  const setB = new Set(wb);
+  const overlap = wa.filter((w) => setB.has(w)).length;
+  return overlap / Math.min(wa.length, wb.length) >= 0.5;
+}
+
+function toSignedBreakdown(row: ExtractedInvoiceRow): TaxBreakdown {
+  const sign = row.isCreditNote && row.taxableValue >= 0 && row.igst >= 0 && row.cgst >= 0 && row.sgst >= 0 ? -1 : 1;
+  return {
+    taxableValue: round2(sign * row.taxableValue),
+    igst: round2(sign * row.igst),
+    cgst: round2(sign * row.cgst),
+    sgst: round2(sign * row.sgst),
+  };
+}
+
+function breakdownDiffMax(a: TaxBreakdown, b: TaxBreakdown): number {
+  return Math.max(
+    Math.abs(round2(a.taxableValue - b.taxableValue)),
+    Math.abs(round2(a.igst - b.igst)),
+    Math.abs(round2(a.cgst - b.cgst)),
+    Math.abs(round2(a.sgst - b.sgst)),
+  );
+}
+
+export function buildTransactionMismatches(
+  tallyPurchaseItems: ExtractedInvoiceRow[],
+  portal2bItems: ExtractedInvoiceRow[],
+  table8aItems: ExtractedInvoiceRow[],
+  targetMonthSet: Set<string>,
+): TransactionMismatchItem[] {
+  const inScope = (row: ExtractedInvoiceRow) => targetMonthSet.size === 0 || targetMonthSet.has(row.monthKey);
+
+  const tallyList = tallyPurchaseItems.filter(inScope);
+  const p2bList = portal2bItems.filter(inScope);
+  const t8aAll = table8aItems.filter(inScope);
+
+  if (tallyList.length === 0 && p2bList.length === 0 && t8aAll.length === 0) {
+    return [];
+  }
+
+  const t8aEligible = t8aAll.filter((r) => !r.isIneligible);
+  const t8aIneligible = t8aAll.filter((r) => Boolean(r.isIneligible));
+
+  interface PortalPair {
+    monthKey: string;
+    p2b: ExtractedInvoiceRow | null;
+    t8a: ExtractedInvoiceRow | null;
+    docNo: string;
+    partyName: string;
+    gstin: string;
+    isCreditNote: boolean;
+    taxableValue: number;
+    igst: number;
+    cgst: number;
+    sgst: number;
+  }
+
+  const used8a = new Set<number>();
+  const portalPairs: PortalPair[] = [];
+
+  // Pair GSTR-2B rows with eligible Table 8A rows
+  for (const p of p2bList) {
+    const pSigned = toSignedBreakdown(p);
+    const pDoc = normDocToken(p.docNo);
+    let matchIdx = -1;
+
+    if (pDoc) {
+      matchIdx = t8aEligible.findIndex(
+        (e, idx) =>
+          !used8a.has(idx) &&
+          normDocToken(e.docNo) === pDoc &&
+          e.isCreditNote === p.isCreditNote &&
+          (!p.gstin || !e.gstin || p.gstin === e.gstin),
+      );
+    }
+    if (matchIdx === -1) {
+      matchIdx = t8aEligible.findIndex(
+        (e, idx) =>
+          !used8a.has(idx) &&
+          e.monthKey === p.monthKey &&
+          e.isCreditNote === p.isCreditNote &&
+          ((p.gstin && e.gstin && p.gstin === e.gstin) || partiesMatch(p.partyName, e.partyName)) &&
+          breakdownDiffMax(pSigned, toSignedBreakdown(e)) <= 5,
+      );
+    }
+
+    let matched8a: ExtractedInvoiceRow | null = null;
+    if (matchIdx >= 0) {
+      used8a.add(matchIdx);
+      matched8a = t8aEligible[matchIdx];
+    }
+
+    portalPairs.push({
+      monthKey: p.monthKey,
+      p2b: p,
+      t8a: matched8a,
+      docNo: p.docNo || matched8a?.docNo || '',
+      partyName: p.partyName || matched8a?.partyName || '',
+      gstin: p.gstin || matched8a?.gstin || '',
+      isCreditNote: p.isCreditNote,
+      taxableValue: pSigned.taxableValue,
+      igst: pSigned.igst,
+      cgst: pSigned.cgst,
+      sgst: pSigned.sgst,
+    });
+  }
+
+  // Remaining eligible Table 8A rows not in GSTR-2B
+  t8aEligible.forEach((e, idx) => {
+    if (used8a.has(idx)) return;
+    const eSigned = toSignedBreakdown(e);
+    portalPairs.push({
+      monthKey: e.monthKey,
+      p2b: null,
+      t8a: e,
+      docNo: e.docNo,
+      partyName: e.partyName,
+      gstin: e.gstin,
+      isCreditNote: e.isCreditNote,
+      taxableValue: eSigned.taxableValue,
+      igst: eSigned.igst,
+      cgst: eSigned.cgst,
+      sgst: eSigned.sgst,
+    });
+  });
+
+  const usedPortal = new Set<number>();
+  const results: TransactionMismatchItem[] = [];
+  let seq = 1;
+
+  const makeRow = (
+    status: TransactionMismatchItem['status'],
+    monthKey: string,
+    partyName: string,
+    gstin: string,
+    tallyDocNo: string,
+    portal2bDocNo: string,
+    table8aDocNo: string,
+    tallyVal: TaxBreakdown | null,
+    p2bVal: TaxBreakdown | null,
+    t8aVal: TaxBreakdown | null,
+    note: string,
+  ): TransactionMismatchItem => {
+    const comparePortal = p2bVal ?? t8aVal;
+    const taxableDiff = round2((tallyVal?.taxableValue ?? 0) - (comparePortal?.taxableValue ?? 0));
+    const igstDiff = round2((tallyVal?.igst ?? 0) - (comparePortal?.igst ?? 0));
+    const cgstDiff = round2((tallyVal?.cgst ?? 0) - (comparePortal?.cgst ?? 0));
+    const sgstDiff = round2((tallyVal?.sgst ?? 0) - (comparePortal?.sgst ?? 0));
+    const totalTaxDiff = round2(igstDiff + cgstDiff + sgstDiff);
+    return {
+      id: `tx-${seq++}`,
+      domain: 'purchase_itc',
+      monthKey,
+      monthLabel: getMonthMeta(monthKey).monthLabel,
+      status,
+      partyName: partyName || '—',
+      gstin: gstin || '—',
+      tallyDocNo: tallyDocNo || '—',
+      portal2bDocNo: portal2bDocNo || '—',
+      table8aDocNo: table8aDocNo || '—',
+      tally: tallyVal,
+      portal2b: p2bVal,
+      table8a: t8aVal,
+      taxableDiff,
+      igstDiff,
+      cgstDiff,
+      sgstDiff,
+      totalTaxDiff,
+      note,
+    };
+  };
+
+  for (const t of tallyList) {
+    const tSigned: TaxBreakdown = {
+      taxableValue: round2(t.taxableValue),
+      igst: round2(t.igst),
+      cgst: round2(t.cgst),
+      sgst: round2(t.sgst),
+    };
+    const tDoc = normDocToken(t.docNo);
+
+    // Pass 1: exact normalized invoice/voucher number
+    let pIdx = -1;
+    if (tDoc) {
+      pIdx = portalPairs.findIndex(
+        (p, idx) =>
+          !usedPortal.has(idx) &&
+          normDocToken(p.docNo) === tDoc &&
+          p.isCreditNote === t.isCreditNote &&
+          (!t.gstin || !p.gstin || t.gstin === p.gstin),
+      );
+    }
+
+    // Pass 2: same month + (GSTIN or party similarity) + close taxable & tax (within ₹5)
+    if (pIdx === -1) {
+      pIdx = portalPairs.findIndex(
+        (p, idx) =>
+          !usedPortal.has(idx) &&
+          p.monthKey === t.monthKey &&
+          p.isCreditNote === t.isCreditNote &&
+          ((t.gstin && p.gstin && t.gstin === p.gstin) || partiesMatch(t.partyName, p.partyName)) &&
+          breakdownDiffMax(tSigned, {
+            taxableValue: p.taxableValue,
+            igst: p.igst,
+            cgst: p.cgst,
+            sgst: p.sgst,
+          }) <= 5,
+      );
+    }
+
+    // Pass 3: same month + (GSTIN or party similarity) even if amounts differ -> value mismatch
+    if (pIdx === -1) {
+      pIdx = portalPairs.findIndex(
+        (p, idx) =>
+          !usedPortal.has(idx) &&
+          p.monthKey === t.monthKey &&
+          p.isCreditNote === t.isCreditNote &&
+          ((t.gstin && p.gstin && t.gstin === p.gstin) || partiesMatch(t.partyName, p.partyName)),
+      );
+    }
+
+    if (pIdx >= 0) {
+      usedPortal.add(pIdx);
+      const p = portalPairs[pIdx];
+      const p2bVal = p.p2b ? toSignedBreakdown(p.p2b) : null;
+      const t8aVal = p.t8a ? toSignedBreakdown(p.t8a) : null;
+      const compareVal = p2bVal ?? t8aVal!;
+      const maxDiff = breakdownDiffMax(tSigned, compareVal);
+      const isMatch = maxDiff <= 1;
+      const p2bDocLabel = p.p2b ? `${p.p2b.docNo || 'Invoice'}${p.p2b.isCreditNote ? ' (CDNR)' : ''}` : '';
+      const t8aDocLabel = p.t8a ? `${p.t8a.docNo || 'Invoice'}${p.t8a.isCreditNote ? ' (CDNR)' : ''}` : '';
+
+      let note = 'Matched across Tally & Portal';
+      if (!isMatch) {
+        const taxDelta = round2(
+          tSigned.igst + tSigned.cgst + tSigned.sgst - (compareVal.igst + compareVal.cgst + compareVal.sgst),
+        );
+        const taxbDelta = round2(tSigned.taxableValue - compareVal.taxableValue);
+        const parts: string[] = [];
+        if (Math.abs(taxbDelta) > 1) parts.push(`Taxable Δ ₹${taxbDelta.toLocaleString('en-IN')}`);
+        if (Math.abs(taxDelta) > 1) parts.push(`Tax Δ ₹${taxDelta.toLocaleString('en-IN')}`);
+        note = parts.join(' · ') || 'Amount mismatch between Tally and Portal';
+      }
+
+      results.push(
+        makeRow(
+          isMatch ? 'matched' : 'value_mismatch',
+          t.monthKey,
+          t.partyName || p.partyName,
+          t.gstin || p.gstin,
+          t.docNo,
+          p2bDocLabel,
+          t8aDocLabel,
+          tSigned,
+          p2bVal,
+          t8aVal,
+          note,
+        ),
+      );
+    } else {
+      results.push(
+        makeRow(
+          'only_in_tally',
+          t.monthKey,
+          t.partyName,
+          t.gstin,
+          t.docNo,
+          '',
+          '',
+          tSigned,
+          null,
+          null,
+          'Present in Tally Purchase; missing in GSTR-2B / Table 8A',
+        ),
+      );
+    }
+  }
+
+  // Remaining unmatched portal entries (only in GSTR-2B or Table 8A)
+  portalPairs.forEach((p, idx) => {
+    if (usedPortal.has(idx)) return;
+    const p2bVal = p.p2b ? toSignedBreakdown(p.p2b) : null;
+    const t8aVal = p.t8a ? toSignedBreakdown(p.t8a) : null;
+    const p2bDocLabel = p.p2b ? `${p.p2b.docNo || 'Invoice'}${p.p2b.isCreditNote ? ' (CDNR)' : ''}` : '';
+    const t8aDocLabel = p.t8a ? `${p.t8a.docNo || 'Invoice'}${p.t8a.isCreditNote ? ' (CDNR)' : ''}` : '';
+
+    const status: TransactionMismatchItem['status'] = p2bVal ? 'only_in_portal_2b' : 'only_in_table_8a';
+    const note = p2bVal
+      ? p.isCreditNote
+        ? 'Credit Note (CDNR) in Portal; missing in Tally Purchase'
+        : 'Present in GSTR-2B / Portal; missing in Tally Purchase'
+      : 'Present in Table 8A Register only; missing in Tally & GSTR-2B';
+
+    results.push(
+      makeRow(status, p.monthKey, p.partyName, p.gstin, '', p2bDocLabel, t8aDocLabel, null, p2bVal, t8aVal, note),
+    );
+  });
+
+  // Ineligible Table 8A rows
+  for (const r of t8aIneligible) {
+    const val: TaxBreakdown = {
+      taxableValue: round2(r.taxableValue),
+      igst: round2(r.igst),
+      cgst: round2(r.cgst),
+      sgst: round2(r.sgst),
+    };
+    const item = makeRow(
+      'ineligible_8a',
+      r.monthKey,
+      r.partyName,
+      r.gstin,
+      '',
+      '',
+      `${r.docNo || 'Invoice'} (Ineligible)`,
+      null,
+      null,
+      val,
+      'Marked Ineligible / Blocked in Table 8A Register (excluded from eligible ITC)',
+    );
+    item.taxableDiff = 0;
+    item.igstDiff = 0;
+    item.cgstDiff = 0;
+    item.sgstDiff = 0;
+    item.totalTaxDiff = 0;
+    results.push(item);
+  }
+
+  const order: Record<TransactionMismatchItem['status'], number> = {
+    value_mismatch: 0,
+    only_in_tally: 1,
+    only_in_portal_2b: 2,
+    only_in_table_8a: 3,
+    ineligible_8a: 4,
+    matched: 5,
+  };
+
+  return results.sort((a, b) => {
+    const od = order[a.status] - order[b.status];
+    if (od !== 0) return od;
+    return a.monthKey.localeCompare(b.monthKey);
+  });
+}
+
 export async function runGstExtractionPipeline(inputs: ExtractionInputs): Promise<{
   months: MonthlyGstRecord[];
   variances: VarianceFlag[];
@@ -3366,6 +3920,7 @@ export async function runGstExtractionPipeline(inputs: ExtractionInputs): Promis
   gstr9System: Gstr9SystemSummary | null;
   table8aRegister: Table8aRegisterSummary | null;
   gstr9RecoLines: Gstr9RecoLine[];
+  transactionMismatches: TransactionMismatchItem[];
 }> {
   const sources: ParsedSourceInfo[] = [];
   const warnings: string[] = [];
@@ -3378,6 +3933,9 @@ export async function runGstExtractionPipeline(inputs: ExtractionInputs): Promis
   const cdnr2bMap = new Map<string, TaxBreakdown>();
   const tallySalesMap = new Map<string, TaxBreakdown>();
   const tallyPurchaseMap = new Map<string, TaxBreakdown>();
+  const portal2bItems: ExtractedInvoiceRow[] = [];
+  const tallyPurchaseItems: ExtractedInvoiceRow[] = [];
+  const table8aItems: ExtractedInvoiceRow[] = [];
   let table8aRegister: Table8aRegisterSummary | null = null;
   let gstr9System: Gstr9SystemSummary | null = null;
 
@@ -3441,6 +3999,8 @@ export async function runGstExtractionPipeline(inputs: ExtractionInputs): Promis
       for (const [m, val] of extracted.cdnrByMonth.entries()) {
         cdnr2bMap.set(m, addBreakdowns(cdnr2bMap.get(m) ?? emptyBreakdown(), val));
       }
+      if (extracted.b2bItems) portal2bItems.push(...extracted.b2bItems);
+      if (extracted.cdnrItems) portal2bItems.push(...extracted.cdnrItems);
       sources.push({
         fileType: 'gstr2b_excel',
         fileName: file.fileName,
@@ -3470,6 +4030,7 @@ export async function runGstExtractionPipeline(inputs: ExtractionInputs): Promis
       for (const [m, val] of extracted.totalsByMonth.entries()) {
         tallyPurchaseMap.set(m, addBreakdowns(tallyPurchaseMap.get(m) ?? emptyBreakdown(), val));
       }
+      if (extracted.items) tallyPurchaseItems.push(...extracted.items);
       sources.push({
         fileType: 'tally_purchase',
         fileName: file.fileName,
@@ -3480,7 +4041,9 @@ export async function runGstExtractionPipeline(inputs: ExtractionInputs): Promis
     }),
     mapWithConcurrency(inputs.table8aFiles ?? [], 2, async (file) => {
       const extracted = await extractTable8aFile(file.buffer, file.fileName, file.mimeType);
-      table8aRegister = table8aRegister ? mergeTable8aRegisters(table8aRegister, extracted) : extracted;
+      const { items: rowItems, ...summaryOnly } = extracted;
+      if (rowItems) table8aItems.push(...rowItems);
+      table8aRegister = table8aRegister ? mergeTable8aRegisters(table8aRegister, summaryOnly) : summaryOnly;
       const netTax = round2(
         extracted.netAvailable8a.igst + extracted.netAvailable8a.cgst + extracted.netAvailable8a.sgst,
       );
@@ -3608,6 +4171,12 @@ export async function runGstExtractionPipeline(inputs: ExtractionInputs): Promis
   }
 
   const gstr9RecoLines = buildGstr9RecoLines(months, gstr9System, table8aRegister);
+  const transactionMismatches = buildTransactionMismatches(
+    tallyPurchaseItems,
+    portal2bItems,
+    table8aItems,
+    targetMonthSet,
+  );
 
   return {
     months,
@@ -3617,5 +4186,6 @@ export async function runGstExtractionPipeline(inputs: ExtractionInputs): Promis
     gstr9System,
     table8aRegister,
     gstr9RecoLines,
+    transactionMismatches,
   };
 }

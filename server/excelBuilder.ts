@@ -6,6 +6,8 @@ import type {
   MonthlyGstRecord,
   Table8aRegisterSummary,
   TaxBreakdown,
+  TransactionMismatchItem,
+  VarianceFlag,
 } from '../src/types/gst.ts';
 import { FY_2025_26_MONTHS } from '../src/types/gst.ts';
 import { normalizeMonthKey } from './gstExtractor.ts';
@@ -319,9 +321,608 @@ export interface Gstr9WorkbookPayload {
   gstr9System?: Gstr9SystemSummary | null;
   table8aRegister?: Table8aRegisterSummary | null;
   gstr9RecoLines?: Gstr9RecoLine[];
+  variances?: VarianceFlag[];
+  transactionMismatches?: TransactionMismatchItem[];
 }
 
 const GSTR9_SHEET_NAME = 'GSTR-9 Filing & 8A Reco';
+const VARIANCE_SHEET_NAME = 'Variance & Grand Totals';
+const TRANSACTION_SHEET_NAME = 'Transaction Mismatch Report';
+
+function round2(n: number): number {
+  return Math.round((n || 0) * 100) / 100;
+}
+
+function readNumericCell(cell: ExcelJS.Cell): number {
+  const v = cell.value;
+  if (typeof v === 'number') return Number.isFinite(v) ? v : 0;
+  if (typeof v === 'object' && v !== null && 'result' in v && typeof v.result === 'number') {
+    return Number.isFinite(v.result) ? v.result : 0;
+  }
+  if (typeof v === 'string') {
+    const parsed = Number.parseFloat(v.replace(/,/g, '').trim());
+    return Number.isFinite(parsed) ? parsed : 0;
+  }
+  return 0;
+}
+
+function setFormulaWithResult(cell: ExcelJS.Cell, formula: string, result: number): void {
+  cell.value = { formula, result: round2(result) };
+  if (!cell.numFmt) {
+    cell.numFmt = '#,##0.00';
+  }
+}
+
+function refreshComparisonSheetFormulaCaches(sheet: ExcelJS.Worksheet): void {
+  const blocks: Array<{ startRow: number; endRow: number; totRow: number; hasRight: boolean }> = [
+    { startRow: 7, endRow: 18, totRow: 19, hasRight: true },
+    { startRow: 25, endRow: 36, totRow: 37, hasRight: false },
+    { startRow: 42, endRow: 53, totRow: 54, hasRight: false },
+    { startRow: 60, endRow: 71, totRow: 72, hasRight: false },
+    { startRow: 77, endRow: 88, totRow: 89, hasRight: false },
+  ];
+
+  for (const b of blocks) {
+    const groups: Array<{ dataCols: string[]; totCol: string }> = [
+      { dataCols: ['C', 'D', 'E', 'F'], totCol: 'G' },
+      { dataCols: ['J', 'K', 'L', 'M'], totCol: 'N' },
+      ...(b.hasRight ? [{ dataCols: ['Q', 'R', 'S', 'T'], totCol: 'U' }] : []),
+    ];
+
+    for (let r = b.startRow; r <= b.endRow; r++) {
+      for (const g of groups) {
+        const totCell = sheet.getCell(`${g.totCol}${r}`);
+        if (isFormulaCell(totCell)) {
+          const rowSum = round2(
+            g.dataCols.reduce((acc, col) => acc + readNumericCell(sheet.getCell(`${col}${r}`)), 0),
+          );
+          totCell.value = { formula: totCell.formula || `SUM(${g.dataCols[0]}${r}:${g.dataCols[3]}${r})`, result: rowSum };
+        }
+      }
+    }
+
+    for (const g of groups) {
+      for (const col of [...g.dataCols, g.totCol]) {
+        const sumCell = sheet.getCell(`${col}${b.totRow}`);
+        if (isFormulaCell(sumCell)) {
+          let colSum = 0;
+          for (let r = b.startRow; r <= b.endRow; r++) {
+            colSum += readNumericCell(sheet.getCell(`${col}${r}`));
+          }
+          sumCell.value = {
+            formula: sumCell.formula || `SUM(${col}${b.startRow}:${col}${b.endRow})`,
+            result: round2(colSum),
+          };
+        }
+      }
+    }
+  }
+}
+
+function isRangeEmptyBelowRow90(sheet: ExcelJS.Worksheet): boolean {
+  for (let r = 91; r <= 118; r++) {
+    for (const col of ['B', 'C', 'D', 'E', 'F', 'G', 'I', 'J', 'K', 'L', 'M', 'N']) {
+      const val = sheet.getCell(`${col}${r}`).value;
+      if (val !== null && val !== undefined && String(val).trim() !== '') {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+function appendDifferenceAndGrandTotalBlock(sheet: ExcelJS.Worksheet): void {
+  if (!isRangeEmptyBelowRow90(sheet)) {
+    return;
+  }
+
+  sheet.mergeCells('B92:G92');
+  sheet.getCell('B92').value = 'GRAND TOTALS & RECONCILIATION DIFFERENCES (FY 2025-26)';
+  styleHeaderCell(sheet.getCell('B92'), 'FF0F172A');
+
+  const hdrs = ['Particulars / Reconciliation Comparison', 'Taxable Value', 'IGST', 'CGST', 'SGST', 'TOTAL'];
+  ['B', 'C', 'D', 'E', 'F', 'G'].forEach((col, i) => {
+    sheet.getCell(`${col}93`).value = hdrs[i];
+    styleHeaderCell(sheet.getCell(`${col}93`), 'FF334155');
+  });
+
+  const sumVal = (col: string, row: number) => readNumericCell(sheet.getCell(`${col}${row}`));
+
+  const rows: Array<{
+    label: string;
+    isDiff?: boolean;
+    cols: Record<'C' | 'D' | 'E' | 'F', { formula: string; result: number }>;
+  }> = [
+    {
+      label: 'Grand Total: Sales As per GSTR-3B (3.1a)',
+      cols: {
+        C: { formula: 'C19', result: sumVal('C', 19) },
+        D: { formula: 'D19', result: sumVal('D', 19) },
+        E: { formula: 'E19', result: sumVal('E', 19) },
+        F: { formula: 'F19', result: sumVal('F', 19) },
+      },
+    },
+    {
+      label: 'Grand Total: Sales As per GSTR-1',
+      cols: {
+        C: { formula: 'J19', result: sumVal('J', 19) },
+        D: { formula: 'K19', result: sumVal('K', 19) },
+        E: { formula: 'L19', result: sumVal('L', 19) },
+        F: { formula: 'M19', result: sumVal('M', 19) },
+      },
+    },
+    {
+      label: 'Grand Total: Sales As per Tally',
+      cols: {
+        C: { formula: 'Q19', result: sumVal('Q', 19) },
+        D: { formula: 'R19', result: sumVal('R', 19) },
+        E: { formula: 'S19', result: sumVal('S', 19) },
+        F: { formula: 'T19', result: sumVal('T', 19) },
+      },
+    },
+    {
+      label: 'Difference: Sales (GSTR-1 minus GSTR-3B)',
+      isDiff: true,
+      cols: {
+        C: { formula: 'J19-C19', result: round2(sumVal('J', 19) - sumVal('C', 19)) },
+        D: { formula: 'K19-D19', result: round2(sumVal('K', 19) - sumVal('D', 19)) },
+        E: { formula: 'L19-E19', result: round2(sumVal('L', 19) - sumVal('E', 19)) },
+        F: { formula: 'M19-F19', result: round2(sumVal('M', 19) - sumVal('F', 19)) },
+      },
+    },
+    {
+      label: 'Difference: Sales (GSTR-1 minus Tally)',
+      isDiff: true,
+      cols: {
+        C: { formula: 'J19-Q19', result: round2(sumVal('J', 19) - sumVal('Q', 19)) },
+        D: { formula: 'K19-R19', result: round2(sumVal('K', 19) - sumVal('R', 19)) },
+        E: { formula: 'L19-S19', result: round2(sumVal('L', 19) - sumVal('S', 19)) },
+        F: { formula: 'M19-T19', result: round2(sumVal('M', 19) - sumVal('T', 19)) },
+      },
+    },
+    {
+      label: 'Difference: Sales (GSTR-3B minus Tally)',
+      isDiff: true,
+      cols: {
+        C: { formula: 'C19-Q19', result: round2(sumVal('C', 19) - sumVal('Q', 19)) },
+        D: { formula: 'D19-R19', result: round2(sumVal('D', 19) - sumVal('R', 19)) },
+        E: { formula: 'E19-S19', result: round2(sumVal('E', 19) - sumVal('S', 19)) },
+        F: { formula: 'F19-T19', result: round2(sumVal('F', 19) - sumVal('T', 19)) },
+      },
+    },
+    {
+      label: 'Grand Total: GSTR-2B Inward (B2B)',
+      cols: {
+        C: { formula: 'C37', result: sumVal('C', 37) },
+        D: { formula: 'D37', result: sumVal('D', 37) },
+        E: { formula: 'E37', result: sumVal('E', 37) },
+        F: { formula: 'F37', result: sumVal('F', 37) },
+      },
+    },
+    {
+      label: 'Grand Total: GSTR-2B Credit Note (CDNR)',
+      cols: {
+        C: { formula: 'J37', result: sumVal('J', 37) },
+        D: { formula: 'K37', result: sumVal('K', 37) },
+        E: { formula: 'L37', result: sumVal('L', 37) },
+        F: { formula: 'M37', result: sumVal('M', 37) },
+      },
+    },
+    {
+      label: 'Grand Total: GSTR-3B ITC (Table 4A5)',
+      cols: {
+        C: { formula: 'C54', result: sumVal('C', 54) },
+        D: { formula: 'D54', result: sumVal('D', 54) },
+        E: { formula: 'E54', result: sumVal('E', 54) },
+        F: { formula: 'F54', result: sumVal('F', 54) },
+      },
+    },
+    {
+      label: 'Difference: ITC (GSTR-2B B2B minus GSTR-3B 4A5)',
+      isDiff: true,
+      cols: {
+        C: { formula: '0', result: 0 },
+        D: { formula: 'D37-D54', result: round2(sumVal('D', 37) - sumVal('D', 54)) },
+        E: { formula: 'E37-E54', result: round2(sumVal('E', 37) - sumVal('E', 54)) },
+        F: { formula: 'F37-F54', result: round2(sumVal('F', 37) - sumVal('F', 54)) },
+      },
+    },
+    {
+      label: 'Grand Total: Purchase As per Tally',
+      cols: {
+        C: { formula: 'C72', result: sumVal('C', 72) },
+        D: { formula: 'D72', result: sumVal('D', 72) },
+        E: { formula: 'E72', result: sumVal('E', 72) },
+        F: { formula: 'F72', result: sumVal('F', 72) },
+      },
+    },
+    {
+      label: 'Difference: Purchase (GSTR-2B B2B minus Tally Purchase)',
+      isDiff: true,
+      cols: {
+        C: { formula: 'C37-C72', result: round2(sumVal('C', 37) - sumVal('C', 72)) },
+        D: { formula: 'D37-D72', result: round2(sumVal('D', 37) - sumVal('D', 72)) },
+        E: { formula: 'E37-E72', result: round2(sumVal('E', 37) - sumVal('E', 72)) },
+        F: { formula: 'F37-F72', result: round2(sumVal('F', 37) - sumVal('F', 72)) },
+      },
+    },
+    {
+      label: 'Difference: RCM (Declared 3.1d minus Claimed 4A3)',
+      isDiff: true,
+      cols: {
+        C: { formula: '0', result: 0 },
+        D: { formula: 'D89-K89', result: round2(sumVal('D', 89) - sumVal('K', 89)) },
+        E: { formula: 'E89-L89', result: round2(sumVal('E', 89) - sumVal('L', 89)) },
+        F: { formula: 'F89-M89', result: round2(sumVal('F', 89) - sumVal('M', 89)) },
+      },
+    },
+  ];
+
+  rows.forEach((def, idx) => {
+    const r = 94 + idx;
+    const bg = def.isDiff ? 'FFFEF3C7' : undefined;
+    sheet.getCell(`B${r}`).value = def.label;
+    styleDataCell(sheet.getCell(`B${r}`), false, Boolean(def.isDiff), bg);
+
+    let total = 0;
+    (['C', 'D', 'E', 'F'] as const).forEach((col) => {
+      const cell = sheet.getCell(`${col}${r}`);
+      const item = def.cols[col];
+      if (item.formula === '0') {
+        cell.value = 0;
+      } else {
+        setFormulaWithResult(cell, item.formula, item.result);
+      }
+      total += item.result;
+      styleDataCell(cell, true, Boolean(def.isDiff), bg);
+    });
+
+    const totCell = sheet.getCell(`G${r}`);
+    setFormulaWithResult(totCell, `SUM(C${r}:F${r})`, total);
+    styleDataCell(totCell, true, true, def.isDiff ? 'FFFDE68A' : 'FFF1F5F9');
+  });
+}
+
+function writeVarianceAndGrandTotalsSheet(
+  wb: ExcelJS.Workbook,
+  months: MonthlyGstRecord[],
+  variances: VarianceFlag[],
+): string {
+  const existing = wb.getWorksheet(VARIANCE_SHEET_NAME);
+  if (existing) wb.removeWorksheet(existing.id);
+
+  const s = wb.addWorksheet(VARIANCE_SHEET_NAME);
+  s.mergeCells('B2:I2');
+  s.getCell('B2').value = 'GRAND TOTALS & CROSS-SOURCE DIFFERENCE SCHEDULE — FY 2025-26';
+  styleHeaderCell(s.getCell('B2'), 'FF0F172A');
+  s.getRow(2).height = 28;
+
+  // Section 1: Grand Totals by Source
+  s.mergeCells('B4:H4');
+  s.getCell('B4').value = '1. Grand Totals by Source (All Included Months)';
+  styleHeaderCell(s.getCell('B4'), 'FF1E293B');
+
+  ['Source / Return Table', 'Taxable Value', 'IGST', 'CGST', 'SGST', 'Total Tax', 'Grand Total'].forEach((lbl, idx) => {
+    const col = ['B', 'C', 'D', 'E', 'F', 'G', 'H'][idx];
+    s.getCell(`${col}5`).value = lbl;
+    styleHeaderCell(s.getCell(`${col}5`), 'FF334155');
+  });
+
+  const sumField = (picker: (m: MonthlyGstRecord) => TaxBreakdown | null): TaxBreakdown => {
+    let taxableValue = 0;
+    let igst = 0;
+    let cgst = 0;
+    let sgst = 0;
+    for (const m of months) {
+      const v = picker(m);
+      if (v) {
+        taxableValue += v.taxableValue;
+        igst += v.igst;
+        cgst += v.cgst;
+        sgst += v.sgst;
+      }
+    }
+    return { taxableValue: round2(taxableValue), igst: round2(igst), cgst: round2(cgst), sgst: round2(sgst) };
+  };
+
+  const grandSections: Array<{ label: string; val: TaxBreakdown }> = [
+    { label: 'Sales As per GSTR-3B (Table 3.1a)', val: sumField((m) => m.salesGstr3b) },
+    { label: 'Sales As per GSTR-1 (Outward Liability)', val: sumField((m) => m.salesGstr1) },
+    { label: 'Sales As per Tally (Sales Register)', val: sumField((m) => m.salesTally) },
+    { label: 'GSTR-2B Inward Supply (B2B)', val: sumField((m) => m.inwardGstr2b) },
+    { label: 'Credit Note As per 2B Portal (CDNR)', val: sumField((m) => m.creditNote2b) },
+    { label: 'GSTR-3B Inward Supply ITC (Table 4A5)', val: sumField((m) => m.inwardGstr3bItc) },
+    { label: 'Purchase As per Tally (Purchase Register)', val: sumField((m) => m.purchaseTally) },
+    { label: 'RCM Declared in GSTR-3B (Table 3.1d)', val: sumField((m) => m.rcmDeclared3b) },
+    { label: 'RCM Claimed in GSTR-3B (Table 4A3)', val: sumField((m) => m.rcmClaimed3b) },
+  ];
+
+  grandSections.forEach((sec, idx) => {
+    const r = 6 + idx;
+    const totalTax = round2(sec.val.igst + sec.val.cgst + sec.val.sgst);
+    const grandTotal = round2(sec.val.taxableValue + totalTax);
+    s.getCell(`B${r}`).value = sec.label;
+    styleDataCell(s.getCell(`B${r}`), false, true);
+    s.getCell(`C${r}`).value = sec.val.taxableValue;
+    styleDataCell(s.getCell(`C${r}`), true);
+    s.getCell(`D${r}`).value = sec.val.igst;
+    styleDataCell(s.getCell(`D${r}`), true);
+    s.getCell(`E${r}`).value = sec.val.cgst;
+    styleDataCell(s.getCell(`E${r}`), true);
+    s.getCell(`F${r}`).value = sec.val.sgst;
+    styleDataCell(s.getCell(`F${r}`), true);
+    setFormulaWithResult(s.getCell(`G${r}`), `SUM(D${r}:F${r})`, totalTax);
+    styleDataCell(s.getCell(`G${r}`), true, true, 'FFF1F5F9');
+    setFormulaWithResult(s.getCell(`H${r}`), `C${r}+G${r}`, grandTotal);
+    styleDataCell(s.getCell(`H${r}`), true, true, 'FFE2E8F0');
+  });
+
+  // Section 2: Monthly Differences & Grand Total Differences
+  let rStart = 6 + grandSections.length + 2;
+  s.mergeCells(`B${rStart}:J${rStart}`);
+  s.getCell(`B${rStart}`).value = '2. Monthly Cross-Source Differences & Grand Total Variance';
+  styleHeaderCell(s.getCell(`B${rStart}`), 'FF1E293B');
+  rStart++;
+
+  ['Month', 'Comparison', 'Status', 'Taxable Δ', 'IGST Δ', 'CGST Δ', 'SGST Δ', 'Total Tax Δ', 'Audit Note'].forEach(
+    (lbl, idx) => {
+      const col = ['B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J'][idx];
+      s.getCell(`${col}${rStart}`).value = lbl;
+      styleHeaderCell(s.getCell(`${col}${rStart}`), 'FF334155');
+    },
+  );
+  rStart++;
+
+  if (variances.length === 0) {
+    s.mergeCells(`B${rStart}:J${rStart}`);
+    s.getCell(`B${rStart}`).value = 'Upload at least two matching sources for a month to view cross-source differences.';
+    styleDataCell(s.getCell(`B${rStart}`), false);
+  } else {
+    const firstVarRow = rStart;
+    let sumTaxable = 0;
+    let sumIgst = 0;
+    let sumCgst = 0;
+    let sumSgst = 0;
+    let sumTotalTax = 0;
+
+    variances.forEach((v) => {
+      const statusTxt = v.severity === 'match' ? 'MATCHED' : v.severity === 'minor' ? 'ROUNDING' : 'MISMATCH';
+      const bg = v.severity === 'critical' ? 'FFFFF1F2' : v.severity === 'minor' ? 'FFFFFBEB' : undefined;
+      s.getCell(`B${rStart}`).value = v.monthLabel;
+      styleDataCell(s.getCell(`B${rStart}`), false, false, bg);
+      s.getCell(`C${rStart}`).value = v.comparison;
+      styleDataCell(s.getCell(`C${rStart}`), false, false, bg);
+      s.getCell(`D${rStart}`).value = statusTxt;
+      styleDataCell(s.getCell(`D${rStart}`), false, true, bg);
+      s.getCell(`E${rStart}`).value = v.taxableDiff;
+      styleDataCell(s.getCell(`E${rStart}`), true, false, bg);
+      s.getCell(`F${rStart}`).value = v.igstDiff;
+      styleDataCell(s.getCell(`F${rStart}`), true, false, bg);
+      s.getCell(`G${rStart}`).value = v.cgstDiff;
+      styleDataCell(s.getCell(`G${rStart}`), true, false, bg);
+      s.getCell(`H${rStart}`).value = v.sgstDiff;
+      styleDataCell(s.getCell(`H${rStart}`), true, false, bg);
+      setFormulaWithResult(s.getCell(`I${rStart}`), `SUM(F${rStart}:H${rStart})`, v.totalTaxDiff);
+      styleDataCell(s.getCell(`I${rStart}`), true, true, bg);
+      s.getCell(`J${rStart}`).value = v.note;
+      styleDataCell(s.getCell(`J${rStart}`), false, false, bg);
+
+      sumTaxable += v.taxableDiff;
+      sumIgst += v.igstDiff;
+      sumCgst += v.cgstDiff;
+      sumSgst += v.sgstDiff;
+      sumTotalTax += v.totalTaxDiff;
+      rStart++;
+    });
+
+    const lastVarRow = rStart - 1;
+    s.getCell(`B${rStart}`).value = 'GRAND TOTAL (NET)';
+    styleDataCell(s.getCell(`B${rStart}`), false, true, 'FFE2E8F0');
+    s.getCell(`C${rStart}`).value = `${variances.length} comparison check(s)`;
+    styleDataCell(s.getCell(`C${rStart}`), false, true, 'FFE2E8F0');
+    s.getCell(`D${rStart}`).value = `${variances.filter((v) => v.severity !== 'match').length} Flagged`;
+    styleDataCell(s.getCell(`D${rStart}`), false, true, 'FFE2E8F0');
+    setFormulaWithResult(s.getCell(`E${rStart}`), `SUM(E${firstVarRow}:E${lastVarRow})`, sumTaxable);
+    styleDataCell(s.getCell(`E${rStart}`), true, true, 'FFE2E8F0');
+    setFormulaWithResult(s.getCell(`F${rStart}`), `SUM(F${firstVarRow}:F${lastVarRow})`, sumIgst);
+    styleDataCell(s.getCell(`F${rStart}`), true, true, 'FFE2E8F0');
+    setFormulaWithResult(s.getCell(`G${rStart}`), `SUM(G${firstVarRow}:G${lastVarRow})`, sumCgst);
+    styleDataCell(s.getCell(`G${rStart}`), true, true, 'FFE2E8F0');
+    setFormulaWithResult(s.getCell(`H${rStart}`), `SUM(H${firstVarRow}:H${lastVarRow})`, sumSgst);
+    styleDataCell(s.getCell(`H${rStart}`), true, true, 'FFE2E8F0');
+    setFormulaWithResult(s.getCell(`I${rStart}`), `SUM(I${firstVarRow}:I${lastVarRow})`, sumTotalTax);
+    styleDataCell(s.getCell(`I${rStart}`), true, true, 'FFE2E8F0');
+    s.getCell(`J${rStart}`).value = 'Sum of listed cross-source differences';
+    styleDataCell(s.getCell(`J${rStart}`), false, true, 'FFE2E8F0');
+  }
+
+  const widths: Record<string, number> = {
+    A: 4,
+    B: 38,
+    C: 30,
+    D: 15,
+    E: 15,
+    F: 15,
+    G: 15,
+    H: 15,
+    I: 16,
+    J: 42,
+  };
+  Object.entries(widths).forEach(([col, w]) => {
+    s.getColumn(col).width = w;
+  });
+
+  return VARIANCE_SHEET_NAME;
+}
+
+function writeTransactionMismatchSheet(
+  wb: ExcelJS.Workbook,
+  items: TransactionMismatchItem[],
+): string {
+  const existing = wb.getWorksheet(TRANSACTION_SHEET_NAME);
+  if (existing) wb.removeWorksheet(existing.id);
+
+  const s = wb.addWorksheet(TRANSACTION_SHEET_NAME);
+  s.mergeCells('B2:Q2');
+  s.getCell('B2').value = 'INDIVIDUAL TRANSACTION MISMATCH REPORT (TALLY PURCHASE vs GSTR-2B vs TABLE 8A)';
+  styleHeaderCell(s.getCell('B2'), 'FF0F172A');
+  s.getRow(2).height = 28;
+
+  const headers = [
+    'Month',
+    'Match Status',
+    'Party / Legal Name',
+    'Supplier GSTIN',
+    'Tally Voucher/Inv No.',
+    'GSTR-2B Doc No.',
+    'Table 8A Doc No.',
+    'Tally Taxable',
+    'Tally Tax',
+    'Portal 2B Taxable',
+    'Portal 2B Tax',
+    'Table 8A Taxable',
+    'Table 8A Tax',
+    'Taxable Diff (Tally - Portal)',
+    'Tax Diff (Tally - Portal)',
+    'Mismatch Note',
+  ];
+  const cols = ['B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'K', 'L', 'M', 'N', 'O', 'P', 'Q'];
+  cols.forEach((col, idx) => {
+    s.getCell(`${col}4`).value = headers[idx];
+    styleHeaderCell(s.getCell(`${col}4`), 'FF334155');
+  });
+
+  const statusLabels: Record<TransactionMismatchItem['status'], string> = {
+    matched: 'MATCHED',
+    value_mismatch: 'VALUE MISMATCH',
+    only_in_tally: 'ONLY IN TALLY',
+    only_in_portal_2b: 'ONLY IN GSTR-2B',
+    only_in_table_8a: 'ONLY IN TABLE 8A',
+    ineligible_8a: 'INELIGIBLE IN 8A',
+  };
+
+  let r = 5;
+  let sumTallyTaxable = 0;
+  let sumTallyTax = 0;
+  let sum2bTaxable = 0;
+  let sum2bTax = 0;
+  let sum8aTaxable = 0;
+  let sum8aTax = 0;
+  let sumTaxableDiff = 0;
+  let sumTaxDiff = 0;
+
+  for (const item of items) {
+    const bg =
+      item.status === 'matched'
+        ? undefined
+        : item.status === 'value_mismatch' || item.status === 'only_in_portal_2b'
+          ? 'FFFFF1F2'
+          : 'FFFFFBEB';
+
+    const tTaxable = item.tally?.taxableValue ?? 0;
+    const tTax = item.tally ? round2(item.tally.igst + item.tally.cgst + item.tally.sgst) : 0;
+    const pTaxable = item.portal2b?.taxableValue ?? 0;
+    const pTax = item.portal2b ? round2(item.portal2b.igst + item.portal2b.cgst + item.portal2b.sgst) : 0;
+    const aTaxable = item.table8a?.taxableValue ?? 0;
+    const aTax = item.table8a ? round2(item.table8a.igst + item.table8a.cgst + item.table8a.sgst) : 0;
+
+    s.getCell(`B${r}`).value = item.monthLabel;
+    styleDataCell(s.getCell(`B${r}`), false, false, bg);
+    s.getCell(`C${r}`).value = statusLabels[item.status];
+    styleDataCell(s.getCell(`C${r}`), false, true, bg);
+    s.getCell(`D${r}`).value = item.partyName;
+    styleDataCell(s.getCell(`D${r}`), false, false, bg);
+    s.getCell(`E${r}`).value = item.gstin;
+    styleDataCell(s.getCell(`E${r}`), false, false, bg);
+    s.getCell(`F${r}`).value = item.tallyDocNo;
+    styleDataCell(s.getCell(`F${r}`), false, false, bg);
+    s.getCell(`G${r}`).value = item.portal2bDocNo;
+    styleDataCell(s.getCell(`G${r}`), false, false, bg);
+    s.getCell(`H${r}`).value = item.table8aDocNo;
+    styleDataCell(s.getCell(`H${r}`), false, false, bg);
+    s.getCell(`I${r}`).value = tTaxable;
+    styleDataCell(s.getCell(`I${r}`), true, false, bg);
+    s.getCell(`J${r}`).value = tTax;
+    styleDataCell(s.getCell(`J${r}`), true, false, bg);
+    s.getCell(`K${r}`).value = pTaxable;
+    styleDataCell(s.getCell(`K${r}`), true, false, bg);
+    s.getCell(`L${r}`).value = pTax;
+    styleDataCell(s.getCell(`L${r}`), true, false, bg);
+    s.getCell(`M${r}`).value = aTaxable;
+    styleDataCell(s.getCell(`M${r}`), true, false, bg);
+    s.getCell(`N${r}`).value = aTax;
+    styleDataCell(s.getCell(`N${r}`), true, false, bg);
+    s.getCell(`O${r}`).value = item.taxableDiff;
+    styleDataCell(s.getCell(`O${r}`), true, item.taxableDiff !== 0, bg);
+    s.getCell(`P${r}`).value = item.totalTaxDiff;
+    styleDataCell(s.getCell(`P${r}`), true, item.totalTaxDiff !== 0, bg);
+    s.getCell(`Q${r}`).value = item.note;
+    styleDataCell(s.getCell(`Q${r}`), false, false, bg);
+
+    sumTallyTaxable += tTaxable;
+    sumTallyTax += tTax;
+    sum2bTaxable += pTaxable;
+    sum2bTax += pTax;
+    sum8aTaxable += aTaxable;
+    sum8aTax += aTax;
+    sumTaxableDiff += item.taxableDiff;
+    sumTaxDiff += item.totalTaxDiff;
+    r++;
+  }
+
+  const lastRow = r - 1;
+  s.getCell(`B${r}`).value = 'GRAND TOTAL';
+  styleDataCell(s.getCell(`B${r}`), false, true, 'FFE2E8F0');
+  s.getCell(`C${r}`).value = `${items.length} Transaction(s)`;
+  styleDataCell(s.getCell(`C${r}`), false, true, 'FFE2E8F0');
+  ['D', 'E', 'F', 'G', 'H'].forEach((c) => {
+    s.getCell(`${c}${r}`).value = '';
+    styleDataCell(s.getCell(`${c}${r}`), false, true, 'FFE2E8F0');
+  });
+  setFormulaWithResult(s.getCell(`I${r}`), `SUM(I5:I${lastRow})`, sumTallyTaxable);
+  styleDataCell(s.getCell(`I${r}`), true, true, 'FFE2E8F0');
+  setFormulaWithResult(s.getCell(`J${r}`), `SUM(J5:J${lastRow})`, sumTallyTax);
+  styleDataCell(s.getCell(`J${r}`), true, true, 'FFE2E8F0');
+  setFormulaWithResult(s.getCell(`K${r}`), `SUM(K5:K${lastRow})`, sum2bTaxable);
+  styleDataCell(s.getCell(`K${r}`), true, true, 'FFE2E8F0');
+  setFormulaWithResult(s.getCell(`L${r}`), `SUM(L5:L${lastRow})`, sum2bTax);
+  styleDataCell(s.getCell(`L${r}`), true, true, 'FFE2E8F0');
+  setFormulaWithResult(s.getCell(`M${r}`), `SUM(M5:M${lastRow})`, sum8aTaxable);
+  styleDataCell(s.getCell(`M${r}`), true, true, 'FFE2E8F0');
+  setFormulaWithResult(s.getCell(`N${r}`), `SUM(N5:N${lastRow})`, sum8aTax);
+  styleDataCell(s.getCell(`N${r}`), true, true, 'FFE2E8F0');
+  setFormulaWithResult(s.getCell(`O${r}`), `SUM(O5:O${lastRow})`, sumTaxableDiff);
+  styleDataCell(s.getCell(`O${r}`), true, true, 'FFE2E8F0');
+  setFormulaWithResult(s.getCell(`P${r}`), `SUM(P5:P${lastRow})`, sumTaxDiff);
+  styleDataCell(s.getCell(`P${r}`), true, true, 'FFE2E8F0');
+  s.getCell(`Q${r}`).value = `${items.filter((i) => i.status !== 'matched').length} mismatch / unlinked item(s)`;
+  styleDataCell(s.getCell(`Q${r}`), false, true, 'FFE2E8F0');
+
+  const widths: Record<string, number> = {
+    A: 4,
+    B: 14,
+    C: 19,
+    D: 28,
+    E: 18,
+    F: 19,
+    G: 19,
+    H: 22,
+    I: 15,
+    J: 14,
+    K: 15,
+    L: 14,
+    M: 15,
+    N: 14,
+    O: 17,
+    P: 17,
+    Q: 44,
+  };
+  Object.entries(widths).forEach(([col, w]) => {
+    s.getColumn(col).width = w;
+  });
+
+  return TRANSACTION_SHEET_NAME;
+}
 
 function writeGstr9Sheet(
   wb: ExcelJS.Workbook,
@@ -504,6 +1105,8 @@ export async function populateComparisonWorkbook(
   buffer: Buffer;
   sheetName: string;
   gstr9SheetName?: string;
+  varianceSheetName?: string;
+  transactionSheetName?: string;
   usedUploadedTemplate: boolean;
   warnings: string[];
 }> {
@@ -578,6 +1181,9 @@ export async function populateComparisonWorkbook(
     }
   }
 
+  refreshComparisonSheetFormulaCaches(sheet);
+  appendDifferenceAndGrandTotalBlock(sheet);
+
   let gstr9SheetName: string | undefined;
   if (
     gstr9Payload &&
@@ -588,11 +1194,21 @@ export async function populateComparisonWorkbook(
     gstr9SheetName = writeGstr9Sheet(wb, sheet.name, gstr9Payload);
   }
 
+  const varianceSheetName = writeVarianceAndGrandTotalsSheet(wb, months, gstr9Payload?.variances ?? []);
+  const transactionSheetName =
+    gstr9Payload?.transactionMismatches && gstr9Payload.transactionMismatches.length > 0
+      ? writeTransactionMismatchSheet(wb, gstr9Payload.transactionMismatches)
+      : undefined;
+
+  wb.calcProperties.fullCalcOnLoad = true;
+
   const outArrayBuffer = await wb.xlsx.writeBuffer();
   return {
     buffer: Buffer.from(outArrayBuffer),
     sheetName: sheet.name,
     gstr9SheetName,
+    varianceSheetName,
+    transactionSheetName,
     usedUploadedTemplate,
     warnings,
   };

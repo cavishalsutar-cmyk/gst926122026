@@ -282,6 +282,44 @@ export const SummaryTables: React.FC<SummaryTablesProps> = ({
                     );
                   })}
                 </tbody>
+                <tfoot>
+                  {(() => {
+                    const totals = months.reduce(
+                      (acc, m) => {
+                        const v = m[block.key];
+                        if (v) {
+                          acc.taxableValue += v.taxableValue;
+                          acc.igst += v.igst;
+                          acc.cgst += v.cgst;
+                          acc.sgst += v.sgst;
+                        }
+                        return acc;
+                      },
+                      { taxableValue: 0, igst: 0, cgst: 0, sgst: 0 },
+                    );
+                    const grandTotal = sumTotal(totals);
+                    return (
+                      <tr className="border-t-2 border-slate-300 bg-slate-100/90 text-[13px] font-bold text-slate-900 h-10">
+                        <td className="py-2 px-4 whitespace-nowrap">GRAND TOTAL</td>
+                        <td className="py-2 px-4 text-right font-mono tabular-nums whitespace-nowrap">
+                          {formatInr(totals.taxableValue)}
+                        </td>
+                        <td className="py-2 px-4 text-right font-mono tabular-nums whitespace-nowrap">
+                          {formatInr(totals.igst)}
+                        </td>
+                        <td className="py-2 px-4 text-right font-mono tabular-nums whitespace-nowrap">
+                          {formatInr(totals.cgst)}
+                        </td>
+                        <td className="py-2 px-4 text-right font-mono tabular-nums whitespace-nowrap">
+                          {formatInr(totals.sgst)}
+                        </td>
+                        <td className="py-2 px-4 text-right font-mono tabular-nums bg-slate-200/70 whitespace-nowrap">
+                          {formatInr(grandTotal)}
+                        </td>
+                      </tr>
+                    );
+                  })()}
+                </tfoot>
               </table>
             </div>
           </div>
