@@ -12,6 +12,7 @@ export interface MonthlyGstRecord {
   salesGstr3b: TaxBreakdown | null;
   salesGstr1: TaxBreakdown | null;
   salesTally: TaxBreakdown | null;
+  salesCreditNoteTally?: TaxBreakdown | null;
   inwardGstr2b: TaxBreakdown | null;
   creditNote2b: TaxBreakdown | null;
   inwardGstr3bItc: TaxBreakdown | null;
@@ -45,6 +46,8 @@ export interface ParsedSourceInfo {
     | 'gstr2b_excel'
     | 'tally_sales'
     | 'tally_purchase'
+    | 'tally_credit_note'
+    | 'tally_debit_note'
     | 'table8a_register'
     | 'gstr9_system'
     | 'comparison_template';

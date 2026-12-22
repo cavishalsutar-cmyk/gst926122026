@@ -35,6 +35,15 @@ function addBreakdowns(a: TaxBreakdown, b: TaxBreakdown): TaxBreakdown {
   };
 }
 
+function subtractBreakdowns(a: TaxBreakdown, b: TaxBreakdown): TaxBreakdown {
+  return {
+    taxableValue: round2(a.taxableValue - b.taxableValue),
+    igst: round2(a.igst - b.igst),
+    cgst: round2(a.cgst - b.cgst),
+    sgst: round2(a.sgst - b.sgst),
+  };
+}
+
 function parseNumeric(val: unknown): number {
   if (typeof val === 'number') {
     return Number.isFinite(val) ? val : 0;
@@ -2676,12 +2685,16 @@ export async function extractGstr2bFile(
   };
 }
 
+export type TallyRegisterType = 'sales' | 'purchase' | 'credit_note' | 'debit_note';
+
 export interface TallyRegisterExtraction {
   totalsByMonth: Map<string, TaxBreakdown>;
   rowCount: number;
   sheetName: string;
   detectedMonths: string[];
   items?: ExtractedInvoiceRow[];
+  noteTotalsByMonth?: Map<string, TaxBreakdown>;
+  noteItems?: ExtractedInvoiceRow[];
 }
 
 type TallyColKind =
@@ -2699,7 +2712,7 @@ type TallyColKind =
   | 'round_off'
   | 'unknown';
 
-function classifyTallyColumn(rawCol: string, registerType: 'sales' | 'purchase'): TallyColKind {
+function classifyTallyColumn(rawCol: string, registerType: TallyRegisterType): TallyColKind {
   const col = normalizeHeaderCell(rawCol);
   if (!col || col.length > 75) return 'unknown';
 
@@ -2742,9 +2755,14 @@ function classifyTallyColumn(rawCol: string, registerType: 'sales' | 'purchase')
   if (/\bcess\b/.test(col) && !/\brate\b/.test(col)) return 'cess';
   if (/\bround(?:ing)?\s*off\b/.test(col)) return 'round_off';
 
-  const hasSales = /\bsales?\b/.test(col);
-  const hasPurchase = /\bpurchases?\b/.test(col);
-  const matchesRegisterWord = registerType === 'sales' ? hasSales : hasPurchase;
+  const hasSales = /\bsales?\b/.test(col) || col.includes('credit note');
+  const hasPurchase = /\bpurchases?\b/.test(col) || col.includes('debit note');
+  const matchesRegisterWord =
+    registerType === 'sales'
+      ? hasSales
+      : registerType === 'purchase'
+        ? hasPurchase
+        : hasSales || hasPurchase || col.includes('return');
 
   const hasIgst = /\bigst\b/.test(col) || col.includes('integrated');
   const hasCgst = /\bcgst\b/.test(col) || col.includes('central tax') || col.includes('central gst');
@@ -2826,10 +2844,16 @@ function isTallySummaryOrBlankSkipRow(row: unknown[], colsToCheck: number[]): bo
 function extractTallySheet(
   sheet: XLSX.WorkSheet,
   sheetName: string,
-  registerType: 'sales' | 'purchase',
+  registerType: TallyRegisterType,
   fileName: string,
   date1904: boolean,
-): { totalsByMonth: Map<string, TaxBreakdown>; rowCount: number; items: ExtractedInvoiceRow[] } | null {
+): {
+  totalsByMonth: Map<string, TaxBreakdown>;
+  rowCount: number;
+  items: ExtractedInvoiceRow[];
+  noteTotalsByMonth: Map<string, TaxBreakdown>;
+  noteItems: ExtractedInvoiceRow[];
+} | null {
   const rows = XLSX.utils.sheet_to_json<unknown[]>(sheet, { header: 1, raw: true, defval: '' });
   if (rows.length <= 1) return null;
 
@@ -2859,6 +2883,9 @@ function extractTallySheet(
         c.includes('utgst') ||
         /\bsales?\b/.test(c) ||
         /\bpurchases?\b/.test(c) ||
+        c.includes('credit note') ||
+        c.includes('debit note') ||
+        /\breturn\b/.test(c) ||
         c.includes('taxable') ||
         c.includes('gross total') ||
         c === 'debit' ||
@@ -2879,7 +2906,16 @@ function extractTallySheet(
     for (let r = 0; r < Math.min(25, rows.length); r++) {
       const row = (rows[r] || []).map((v) => normalizeHeaderCell(v));
       const hasTaxCol = row.some((c) => c.includes('igst') || c.includes('cgst') || c.includes('sgst') || c.includes('utgst'));
-      const hasValCol = row.some((c) => /\bsales?\b/.test(c) || /\bpurchases?\b/.test(c) || c.includes('taxable') || c.includes('gross total'));
+      const hasValCol = row.some(
+        (c) =>
+          /\bsales?\b/.test(c) ||
+          /\bpurchases?\b/.test(c) ||
+          c.includes('credit note') ||
+          c.includes('debit note') ||
+          /\breturn\b/.test(c) ||
+          c.includes('taxable') ||
+          c.includes('gross total'),
+      );
       if (hasTaxCol && hasValCol) {
         headerRowIdx = r;
         const pInfo = extractPeriodFromRows(rows, r + 1, sheetName, fileName);
@@ -2895,7 +2931,14 @@ function extractTallySheet(
       const row = (rows[r] || []).map((v) => normalizeHeaderCell(v));
       const pIdx = row.findIndex((c) => c.includes('particular'));
       const hasTaxOrAmount = row.some(
-        (c) => /\bsales?\b/.test(c) || /\bpurchases?\b/.test(c) || c.includes('igst') || c.includes('cgst') || c.includes('sgst'),
+        (c) =>
+          /\bsales?\b/.test(c) ||
+          /\bpurchases?\b/.test(c) ||
+          c.includes('credit note') ||
+          c.includes('debit note') ||
+          c.includes('igst') ||
+          c.includes('cgst') ||
+          c.includes('sgst'),
       );
       if (pIdx >= 0 && hasTaxOrAmount) {
         // Confirm rows below actually contain month names
@@ -3048,8 +3091,11 @@ function extractTallySheet(
 
   const totalsByMonth = new Map<string, TaxBreakdown>();
   const items: ExtractedInvoiceRow[] = [];
+  const noteTotalsByMonth = new Map<string, TaxBreakdown>();
+  const noteItems: ExtractedInvoiceRow[] = [];
   let rowCount = 0;
   let currentVerticalMonth: string | null = null;
+  const isDedicatedNoteRegister = registerType === 'credit_note' || registerType === 'debit_note';
 
   for (let r = dataStartRow; r < rows.length; r++) {
     const row = rows[r] || [];
@@ -3074,7 +3120,12 @@ function extractTallySheet(
       const ledgerKind = classifyTallyColumn(partName, registerType);
       const dr = debitCol >= 0 ? parseNumeric(row[debitCol]) : 0;
       const cr = creditCol >= 0 ? parseNumeric(row[creditCol]) : 0;
-      const amt = registerType === 'sales' ? cr - dr : dr - cr;
+      const amt =
+        registerType === 'sales'
+          ? cr - dr
+          : registerType === 'purchase'
+            ? dr - cr
+            : Math.abs(registerType === 'credit_note' ? cr - dr || dr - cr : dr - cr || cr - dr);
       if (amt === 0) continue;
 
       let delta: TaxBreakdown | null = null;
@@ -3116,35 +3167,87 @@ function extractTallySheet(
     } else if (debitCol >= 0 || creditCol >= 0) {
       const dr = debitCol >= 0 ? parseNumeric(row[debitCol]) : 0;
       const cr = creditCol >= 0 ? parseNumeric(row[creditCol]) : 0;
-      const grossFallback = registerType === 'sales' ? cr || dr : dr || cr;
+      const grossFallback =
+        registerType === 'sales' || registerType === 'credit_note' ? cr || dr : dr || cr;
       taxable = round2(grossFallback - (igst + cgst + sgst + cess + roundOff));
     }
 
     if (taxable === 0 && igst === 0 && cgst === 0 && sgst === 0) continue;
 
-    const prev = totalsByMonth.get(monthKey) ?? emptyBreakdown();
-    totalsByMonth.set(monthKey, addBreakdowns(prev, { taxableValue: taxable, igst, cgst, sgst }));
     const vType = vchTypeCol >= 0 ? String(row[vchTypeCol] ?? '').trim() : '';
     const vTypeLower = vType.toLowerCase();
     const fallbackVchNo = vchNoCol >= 0 ? String(row[vchNoCol] ?? '').trim() : '';
     const primaryDocNo = docNoCol >= 0 ? String(row[docNoCol] ?? '').trim() || fallbackVchNo : fallbackVchNo;
-    items.push({
-      monthKey,
-      docNo: primaryDocNo,
-      date: dateCol >= 0 ? formatExcelDateScalar(row[dateCol]) : '',
-      partyName: particularsCol >= 0 ? String(row[particularsCol] ?? '').trim() : '',
-      gstin: gstinCol >= 0 ? String(row[gstinCol] ?? '').trim().toUpperCase() : '',
-      voucherType: vType || undefined,
-      isCreditNote: vTypeLower.includes('credit note') || vTypeLower.includes('debit note') || taxable < 0,
-      taxableValue: round2(taxable),
-      igst: round2(igst),
-      cgst: round2(cgst),
-      sgst: round2(sgst),
-    });
+
+    const isEmbeddedSalesCn =
+      registerType === 'sales' && (vTypeLower.includes('credit note') || vTypeLower.includes('sales return'));
+    const isEmbeddedPurchaseDn =
+      registerType === 'purchase' && (vTypeLower.includes('debit note') || vTypeLower.includes('purchase return'));
+
+    if (isDedicatedNoteRegister) {
+      const mag: TaxBreakdown = {
+        taxableValue: Math.abs(round2(taxable)),
+        igst: Math.abs(round2(igst)),
+        cgst: Math.abs(round2(cgst)),
+        sgst: Math.abs(round2(sgst)),
+      };
+      totalsByMonth.set(monthKey, addBreakdowns(totalsByMonth.get(monthKey) ?? emptyBreakdown(), mag));
+      items.push({
+        monthKey,
+        docNo: primaryDocNo,
+        date: dateCol >= 0 ? formatExcelDateScalar(row[dateCol]) : '',
+        partyName: particularsCol >= 0 ? String(row[particularsCol] ?? '').trim() : '',
+        gstin: gstinCol >= 0 ? String(row[gstinCol] ?? '').trim().toUpperCase() : '',
+        voucherType:
+          vType || (registerType === 'debit_note' ? 'Debit Note (Pur. Return)' : 'Credit Note (Sales Return)'),
+        isCreditNote: true,
+        taxableValue: mag.taxableValue,
+        igst: mag.igst,
+        cgst: mag.cgst,
+        sgst: mag.sgst,
+      });
+    } else if (isEmbeddedSalesCn || isEmbeddedPurchaseDn) {
+      const mag: TaxBreakdown = {
+        taxableValue: Math.abs(round2(taxable)),
+        igst: Math.abs(round2(igst)),
+        cgst: Math.abs(round2(cgst)),
+        sgst: Math.abs(round2(sgst)),
+      };
+      noteTotalsByMonth.set(monthKey, addBreakdowns(noteTotalsByMonth.get(monthKey) ?? emptyBreakdown(), mag));
+      noteItems.push({
+        monthKey,
+        docNo: primaryDocNo,
+        date: dateCol >= 0 ? formatExcelDateScalar(row[dateCol]) : '',
+        partyName: particularsCol >= 0 ? String(row[particularsCol] ?? '').trim() : '',
+        gstin: gstinCol >= 0 ? String(row[gstinCol] ?? '').trim().toUpperCase() : '',
+        voucherType: vType || (isEmbeddedPurchaseDn ? 'Debit Note (Pur. Return)' : 'Credit Note (Sales Return)'),
+        isCreditNote: true,
+        taxableValue: mag.taxableValue,
+        igst: mag.igst,
+        cgst: mag.cgst,
+        sgst: mag.sgst,
+      });
+    } else {
+      const prev = totalsByMonth.get(monthKey) ?? emptyBreakdown();
+      totalsByMonth.set(monthKey, addBreakdowns(prev, { taxableValue: taxable, igst, cgst, sgst }));
+      items.push({
+        monthKey,
+        docNo: primaryDocNo,
+        date: dateCol >= 0 ? formatExcelDateScalar(row[dateCol]) : '',
+        partyName: particularsCol >= 0 ? String(row[particularsCol] ?? '').trim() : '',
+        gstin: gstinCol >= 0 ? String(row[gstinCol] ?? '').trim().toUpperCase() : '',
+        voucherType: vType || undefined,
+        isCreditNote: vTypeLower.includes('credit note') || vTypeLower.includes('debit note') || taxable < 0,
+        taxableValue: round2(taxable),
+        igst: round2(igst),
+        cgst: round2(cgst),
+        sgst: round2(sgst),
+      });
+    }
     rowCount++;
   }
 
-  return { totalsByMonth, rowCount, items };
+  return { totalsByMonth, rowCount, items, noteTotalsByMonth, noteItems };
 }
 
 function pickTallyPdfBreakdown(
@@ -3175,13 +3278,21 @@ function pickTallyPdfBreakdown(
 
 function tryDeterministicTallyPdf(
   lines: string[],
-  registerType: 'sales' | 'purchase',
+  registerType: TallyRegisterType,
   fileName: string,
 ): TallyRegisterExtraction | null {
   if (lines.length === 0) return null;
 
   const fyHint = parseFinancialYear(lines.slice(0, 35).join(' ')) || parseFinancialYear(fileName) || DEFAULT_FY_2025_26;
-  const label = registerType === 'sales' ? 'Sales Register PDF' : 'Purchase Register PDF';
+  const label =
+    registerType === 'sales'
+      ? 'Sales Register PDF'
+      : registerType === 'purchase'
+        ? 'Purchase Register PDF'
+        : registerType === 'credit_note'
+          ? 'Credit Note Register PDF'
+          : 'Debit Note Register PDF';
+  const isDedicatedNoteRegister = registerType === 'credit_note' || registerType === 'debit_note';
   const gstinRegex = /\b\d{2}[A-Z]{5}\d{4}[A-Z][A-Z\d]Z[A-Z\d]\b/;
   const dateTokenRegex = /\b(?:\d{1,2}[-/.]\d{1,2}[-/.]\d{2,4}|\d{1,2}[-/\s](?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*[-/\s']?\d{2,4}|20\d{2}[-/]\d{2}[-/]\d{2})\b/i;
   const summarySkipRegex = /\b(?:grand\s*total|sub\s*-?\s*total|monthly\s*total|opening\s*balance|closing\s*balance|carried\s*forward|brought\s*forward|\(cancelled\)|total\s+during\s+the\s+period)\b/;
@@ -3234,7 +3345,15 @@ function tryDeterministicTallyPdf(
 
     const mkRaw = dMatch ? normalizeMonthKey(dMatch[0], fyHint) : null;
     const monthKey = mkRaw ? adjustIndianFyMonthKey(mkRaw, { fileName }) : extractPdfPeriodMonth(lines, undefined, fileName);
-    const val = pickTallyPdfBreakdown(nums, { grossFirst });
+    const rawVal = pickTallyPdfBreakdown(nums, { grossFirst });
+    const val: TaxBreakdown = isDedicatedNoteRegister
+      ? {
+          taxableValue: Math.abs(rawVal.taxableValue),
+          igst: Math.abs(rawVal.igst),
+          cgst: Math.abs(rawVal.cgst),
+          sgst: Math.abs(rawVal.sgst),
+        }
+      : rawVal;
     if (val.taxableValue === 0 && val.igst === 0 && val.cgst === 0 && val.sgst === 0) continue;
 
     totalsByMonth.set(monthKey, addBreakdowns(totalsByMonth.get(monthKey) ?? emptyBreakdown(), val));
@@ -3251,7 +3370,13 @@ function tryDeterministicTallyPdf(
         .trim()
         .slice(0, 60),
       gstin: gMatch ? gMatch[0] : '',
-      isCreditNote: lower.includes('credit note') || lower.includes('debit note') || val.taxableValue < 0,
+      voucherType: isDedicatedNoteRegister
+        ? registerType === 'debit_note'
+          ? 'Debit Note (Pur. Return)'
+          : 'Credit Note (Sales Return)'
+        : undefined,
+      isCreditNote:
+        isDedicatedNoteRegister || lower.includes('credit note') || lower.includes('debit note') || val.taxableValue < 0,
       taxableValue: round2(val.taxableValue),
       igst: round2(val.igst),
       cgst: round2(val.cgst),
@@ -3285,12 +3410,19 @@ function tryDeterministicTallyPdf(
       if (hasDetailLedgerLines && (vchTaxable !== 0 || taxSum !== 0)) {
         const effectiveTaxable =
           vchTaxable === 0 && curGross > taxSum ? round2(curGross - taxSum) : round2(vchTaxable);
-        const val = {
-          taxableValue: curIsCredit && effectiveTaxable > 0 ? -effectiveTaxable : effectiveTaxable,
-          igst: curIsCredit && vchIgst > 0 ? -vchIgst : round2(vchIgst),
-          cgst: curIsCredit && vchCgst > 0 ? -vchCgst : round2(vchCgst),
-          sgst: curIsCredit && vchSgst > 0 ? -vchSgst : round2(vchSgst),
-        };
+        const val = isDedicatedNoteRegister
+          ? {
+              taxableValue: Math.abs(effectiveTaxable),
+              igst: Math.abs(round2(vchIgst)),
+              cgst: Math.abs(round2(vchCgst)),
+              sgst: Math.abs(round2(vchSgst)),
+            }
+          : {
+              taxableValue: curIsCredit && effectiveTaxable > 0 ? -effectiveTaxable : effectiveTaxable,
+              igst: curIsCredit && vchIgst > 0 ? -vchIgst : round2(vchIgst),
+              cgst: curIsCredit && vchCgst > 0 ? -vchCgst : round2(vchCgst),
+              sgst: curIsCredit && vchSgst > 0 ? -vchSgst : round2(vchSgst),
+            };
         totalsByMonth.set(curMonth, addBreakdowns(totalsByMonth.get(curMonth) ?? emptyBreakdown(), val));
         items.push({
           monthKey: curMonth,
@@ -3298,12 +3430,21 @@ function tryDeterministicTallyPdf(
           date: curDate,
           partyName: curParty,
           gstin: curGstin,
-          isCreditNote: curIsCredit || val.taxableValue < 0,
+          voucherType: isDedicatedNoteRegister
+            ? registerType === 'debit_note'
+              ? 'Debit Note (Pur. Return)'
+              : 'Credit Note (Sales Return)'
+            : undefined,
+          isCreditNote: isDedicatedNoteRegister || curIsCredit || val.taxableValue < 0,
           ...val,
         });
         rowCount++;
       } else if (curGross !== 0) {
-        const signedAmt = curIsCredit && curGross > 0 ? -round2(curGross) : round2(curGross);
+        const signedAmt = isDedicatedNoteRegister
+          ? Math.abs(round2(curGross))
+          : curIsCredit && curGross > 0
+            ? -round2(curGross)
+            : round2(curGross);
         const sVal = { taxableValue: signedAmt, igst: 0, cgst: 0, sgst: 0 };
         simpleVoucherTotals.set(
           curMonth,
@@ -3315,7 +3456,12 @@ function tryDeterministicTallyPdf(
           date: curDate,
           partyName: curParty,
           gstin: curGstin,
-          isCreditNote: curIsCredit || signedAmt < 0,
+          voucherType: isDedicatedNoteRegister
+            ? registerType === 'debit_note'
+              ? 'Debit Note (Pur. Return)'
+              : 'Credit Note (Sales Return)'
+            : undefined,
+          isCreditNote: isDedicatedNoteRegister || curIsCredit || signedAmt < 0,
           ...sVal,
         });
         simpleVoucherCount++;
@@ -3381,7 +3527,11 @@ function tryDeterministicTallyPdf(
       } else if (
         lKind === 'explicit_taxable' ||
         lKind === 'register_taxable' ||
-        (registerType === 'sales' ? /\bsales?\b/.test(lLower) : /\bpurchases?\b/.test(lLower))
+        (registerType === 'sales'
+          ? /\bsales?\b/.test(lLower)
+          : registerType === 'purchase'
+            ? /\bpurchases?\b/.test(lLower)
+            : /\b(?:sales?|purchases?|return)\b/.test(lLower))
       ) {
         vchTaxable += amt;
         hasDetailLedgerLines = true;
@@ -3417,13 +3567,21 @@ function tryDeterministicTallyPdf(
         val = pickTallyPdfBreakdown(nums, { grossFirst });
       } else if (hasDebitCreditHeader && nums.length >= 2) {
         const idx = nums.length === 3 && hasClosingHeader
-          ? (registerType === 'sales' ? 1 : 0)
+          ? (registerType === 'sales' || registerType === 'credit_note' ? 1 : 0)
           : nums.length === 2 && hasClosingHeader
             ? 0
-            : (registerType === 'sales' ? 1 : 0);
+            : (registerType === 'sales' || registerType === 'credit_note' ? 1 : 0);
         val = { taxableValue: nums[idx] ?? nums[0], igst: 0, cgst: 0, sgst: 0 };
       } else {
         val = { taxableValue: nums[0], igst: 0, cgst: 0, sgst: 0 };
+      }
+      if (isDedicatedNoteRegister) {
+        val = {
+          taxableValue: Math.abs(val.taxableValue),
+          igst: Math.abs(val.igst),
+          cgst: Math.abs(val.cgst),
+          sgst: Math.abs(val.sgst),
+        };
       }
 
       if (val.taxableValue === 0 && val.igst === 0 && val.cgst === 0 && val.sgst === 0) continue;
@@ -3446,16 +3604,24 @@ function tryDeterministicTallyPdf(
 export async function extractTallyFile(
   buffer: Buffer,
   fileName: string,
-  registerType: 'sales' | 'purchase',
+  registerType: TallyRegisterType,
   mimeType?: string,
 ): Promise<TallyRegisterExtraction> {
+  const label =
+    registerType === 'sales'
+      ? 'Sales Register'
+      : registerType === 'purchase'
+        ? 'Purchase Register'
+        : registerType === 'credit_note'
+          ? 'Credit Note Register'
+          : 'Debit Note Register';
+
   const format = detectFileFormat(fileName, mimeType);
   if (format === 'pdf') {
     const pdfLines = await extractPdfTextLines(buffer);
     const deterministicPdf = tryDeterministicTallyPdf(pdfLines, registerType, fileName);
     if (deterministicPdf) return deterministicPdf;
 
-    const label = registerType === 'sales' ? 'Sales Register' : 'Purchase Register';
     const parsed = await callGeminiStructuredJson(
       [
         { type: 'document', mime_type: 'application/pdf', data: buffer.toString('base64') },
@@ -3523,34 +3689,41 @@ export async function extractTallyFile(
   const isCsv = fileName.toLowerCase().endsWith('.csv');
   const workbook = XLSX.read(buffer, isCsv ? { type: 'buffer', raw: true } : { type: 'buffer', cellDates: false });
   const date1904 = Boolean((workbook.Workbook?.WBProps as { date1904?: boolean } | undefined)?.date1904);
-  const preferredName = registerType === 'sales' ? 'Sales Register' : 'Purchase Register';
+  const preferredNames =
+    registerType === 'sales'
+      ? ['sales register', 'sales']
+      : registerType === 'purchase'
+        ? ['purchase register', 'purchase']
+        : registerType === 'credit_note'
+          ? ['credit note register', 'credit note', 'sales return']
+          : ['debit note register', 'debit note', 'purchase return'];
 
-  // Priority 1: Exact sheet name ("Sales Register" / "Purchase Register")
-  const exactSheetName = workbook.SheetNames.find(
-    (n) => n.trim().toLowerCase() === preferredName.toLowerCase(),
+  const exactSheetName = workbook.SheetNames.find((n) =>
+    preferredNames.includes(n.trim().toLowerCase()),
   );
-  if (exactSheetName) {
-    const res = extractTallySheet(workbook.Sheets[exactSheetName], exactSheetName, registerType, fileName, date1904);
-    if (res) {
-      return {
-        totalsByMonth: res.totalsByMonth,
-        rowCount: res.rowCount,
-        sheetName: exactSheetName,
-        detectedMonths: Array.from(res.totalsByMonth.keys()).sort(),
-        items: res.items,
-      };
-    }
-  }
 
-  // Priority 2: Sheets whose name includes sales/purchase (excluding credit/debit notes) or all parseable register sheets
+  // Determine candidate sheets based on registerType
   const candidateSheetNames = workbook.SheetNames.filter((n) => {
     const lower = n.trim().toLowerCase();
+    if (registerType === 'credit_note') {
+      return lower.includes('credit note') || lower.includes('sales return');
+    }
+    if (registerType === 'debit_note') {
+      return lower.includes('debit note') || lower.includes('purchase return');
+    }
     return lower.includes(registerType) && !lower.includes('credit note') && !lower.includes('debit note');
   });
-  const sheetsToScan = candidateSheetNames.length > 0 ? candidateSheetNames : workbook.SheetNames;
+
+  const sheetsToScan = exactSheetName
+    ? [exactSheetName]
+    : candidateSheetNames.length > 0
+      ? candidateSheetNames
+      : workbook.SheetNames;
 
   const combinedTotals = new Map<string, TaxBreakdown>();
   const combinedItems: ExtractedInvoiceRow[] = [];
+  const combinedNotes = new Map<string, TaxBreakdown>();
+  const combinedNoteItems: ExtractedInvoiceRow[] = [];
   let totalRows = 0;
   const parsedSheetNames: string[] = [];
 
@@ -3563,6 +3736,32 @@ export async function extractTallyFile(
       for (const [m, val] of res.totalsByMonth.entries()) {
         combinedTotals.set(m, addBreakdowns(combinedTotals.get(m) ?? emptyBreakdown(), val));
       }
+      for (const [m, val] of res.noteTotalsByMonth.entries()) {
+        combinedNotes.set(m, addBreakdowns(combinedNotes.get(m) ?? emptyBreakdown(), val));
+      }
+      combinedNoteItems.push(...res.noteItems);
+    }
+  }
+
+  // Also extract embedded companion Credit Note / Debit Note tabs when included inside a Sales/Purchase workbook
+  if (registerType === 'sales' || registerType === 'purchase') {
+    const companionMode: TallyRegisterType = registerType === 'sales' ? 'credit_note' : 'debit_note';
+    const companionSheets = workbook.SheetNames.filter((n) => {
+      if (parsedSheetNames.includes(n)) return false;
+      const lower = n.trim().toLowerCase();
+      return registerType === 'sales'
+        ? lower.includes('credit note') || lower.includes('sales return')
+        : lower.includes('debit note') || lower.includes('purchase return');
+    });
+    for (const cName of companionSheets) {
+      const cRes = extractTallySheet(workbook.Sheets[cName], cName, companionMode, fileName, date1904);
+      if (cRes && cRes.rowCount > 0) {
+        parsedSheetNames.push(cName);
+        for (const [m, val] of cRes.totalsByMonth.entries()) {
+          combinedNotes.set(m, addBreakdowns(combinedNotes.get(m) ?? emptyBreakdown(), val));
+        }
+        combinedNoteItems.push(...cRes.items);
+      }
     }
   }
 
@@ -3571,14 +3770,15 @@ export async function extractTallyFile(
       totalsByMonth: combinedTotals,
       rowCount: totalRows,
       sheetName: parsedSheetNames.join(', '),
-      detectedMonths: Array.from(combinedTotals.keys()).sort(),
+      detectedMonths: Array.from(new Set([...combinedTotals.keys(), ...combinedNotes.keys()])).sort(),
       items: combinedItems,
+      noteTotalsByMonth: combinedNotes.size > 0 ? combinedNotes : undefined,
+      noteItems: combinedNoteItems.length > 0 ? combinedNoteItems : undefined,
     };
   }
 
   // Fallback to Gemini for non-standard Tally Excel/CSV exports
   const previewText = workbookToTextPreview(workbook);
-  const label = registerType === 'sales' ? 'Sales Register' : 'Purchase Register';
   try {
     const parsed = await callGeminiStructuredJson(
       [
@@ -3710,6 +3910,8 @@ export interface ExtractionInputs {
   gstr2bFiles: UploadedInputFile[];
   tallySalesFiles: UploadedInputFile[];
   tallyPurchaseFiles: UploadedInputFile[];
+  tallyCreditNoteFiles?: UploadedInputFile[];
+  tallyDebitNoteFiles?: UploadedInputFile[];
   table8aFiles?: UploadedInputFile[];
   gstr9SystemFiles?: UploadedInputFile[];
 }
@@ -4468,7 +4670,12 @@ export function buildGstr9RecoLines(
     cgst: round2(ann2bB2b.sum.cgst - ann2bCdnr.sum.cgst),
     sgst: round2(ann2bB2b.sum.sgst - ann2bCdnr.sum.sgst),
   };
-  const annTallyPurch = sumAnnualField(months, (m) => m.purchaseTally);
+  const annTallyPurchGross = sumAnnualField(months, (m) => m.purchaseTally);
+  const annTallyPurchDn = sumAnnualField(months, (m) => m.creditNoteTally);
+  const annTallyPurch = {
+    hasData: annTallyPurchGross.hasData || annTallyPurchDn.hasData,
+    sum: subtractBreakdowns(annTallyPurchGross.sum, annTallyPurchDn.sum),
+  };
   const annRcmDecl = sumAnnualField(months, (m) => m.rcmDeclared3b);
 
   if (gstr9System && annSales1.hasData) {
@@ -4858,12 +5065,7 @@ export function buildTransactionMismatches(
   };
 
   for (const t of tallyList) {
-    const tSigned: TaxBreakdown = {
-      taxableValue: round2(t.taxableValue),
-      igst: round2(t.igst),
-      cgst: round2(t.cgst),
-      sgst: round2(t.sgst),
-    };
+    const tSigned: TaxBreakdown = toSignedBreakdown(t);
     const tDoc = normDocToken(t.docNo);
 
     // Pass 1: exact normalized invoice/voucher number
@@ -5561,7 +5763,9 @@ export async function runGstExtractionPipeline(inputs: ExtractionInputs): Promis
   const gstr2bMap = new Map<string, TaxBreakdown>();
   const cdnr2bMap = new Map<string, TaxBreakdown>();
   const tallySalesMap = new Map<string, TaxBreakdown>();
+  const tallySalesCnMap = new Map<string, TaxBreakdown>();
   const tallyPurchaseMap = new Map<string, TaxBreakdown>();
+  const tallyPurchaseDnMap = new Map<string, TaxBreakdown>();
   const portal2bItems: ExtractedInvoiceRow[] = [];
   const tallyPurchaseItems: ExtractedInvoiceRow[] = [];
   const table8aItems: ExtractedInvoiceRow[] = [];
@@ -5646,12 +5850,17 @@ export async function runGstExtractionPipeline(inputs: ExtractionInputs): Promis
       for (const [m, val] of extracted.totalsByMonth.entries()) {
         tallySalesMap.set(m, addBreakdowns(tallySalesMap.get(m) ?? emptyBreakdown(), val));
       }
+      if (extracted.noteTotalsByMonth) {
+        for (const [m, val] of extracted.noteTotalsByMonth.entries()) {
+          tallySalesCnMap.set(m, addBreakdowns(tallySalesCnMap.get(m) ?? emptyBreakdown(), val));
+        }
+      }
       sources.push({
         fileType: 'tally_sales',
         fileName: file.fileName,
         detectedMonths: extracted.detectedMonths,
         targetSection: 'Sales As per Tally (Rows 7–18 Cols Q–T)',
-        details: `${extracted.sheetName} · ${extracted.rowCount} voucher row(s) across ${extracted.detectedMonths.length} month(s)`,
+        details: `${extracted.sheetName} · ${extracted.rowCount} voucher row(s) across ${extracted.detectedMonths.length} month(s)${extracted.noteTotalsByMonth?.size ? ' (incl. embedded Credit Notes deducted)' : ''}`,
       });
     }),
     mapWithConcurrency(inputs.tallyPurchaseFiles, 3, async (file) => {
@@ -5659,13 +5868,50 @@ export async function runGstExtractionPipeline(inputs: ExtractionInputs): Promis
       for (const [m, val] of extracted.totalsByMonth.entries()) {
         tallyPurchaseMap.set(m, addBreakdowns(tallyPurchaseMap.get(m) ?? emptyBreakdown(), val));
       }
+      if (extracted.noteTotalsByMonth) {
+        for (const [m, val] of extracted.noteTotalsByMonth.entries()) {
+          tallyPurchaseDnMap.set(m, addBreakdowns(tallyPurchaseDnMap.get(m) ?? emptyBreakdown(), val));
+        }
+      }
       if (extracted.items) tallyPurchaseItems.push(...extracted.items);
+      if (extracted.noteItems) tallyPurchaseItems.push(...extracted.noteItems);
       sources.push({
         fileType: 'tally_purchase',
         fileName: file.fileName,
         detectedMonths: extracted.detectedMonths,
         targetSection: 'Purchase As per Tally (Rows 60–71 Cols C–F)',
-        details: `${extracted.sheetName} · ${extracted.rowCount} voucher row(s) across ${extracted.detectedMonths.length} month(s)`,
+        details: `${extracted.sheetName} · ${extracted.rowCount} voucher row(s) across ${extracted.detectedMonths.length} month(s)${extracted.noteTotalsByMonth?.size ? ' (incl. embedded Debit Notes → J–M)' : ''}`,
+      });
+    }),
+    mapWithConcurrency(inputs.tallyCreditNoteFiles ?? [], 3, async (file) => {
+      const extracted = await extractTallyFile(file.buffer, file.fileName, 'credit_note', file.mimeType);
+      let cnTotalTax = 0;
+      for (const [m, val] of extracted.totalsByMonth.entries()) {
+        tallySalesCnMap.set(m, addBreakdowns(tallySalesCnMap.get(m) ?? emptyBreakdown(), val));
+        cnTotalTax = round2(cnTotalTax + val.igst + val.cgst + val.sgst);
+      }
+      sources.push({
+        fileType: 'tally_credit_note',
+        fileName: file.fileName,
+        detectedMonths: extracted.detectedMonths,
+        targetSection: 'Less from Sales As per Tally (Rows 7–18 Cols Q–T) & Outward Reco',
+        details: `${extracted.sheetName} · ${extracted.rowCount} Credit Note row(s) (Tax -₹${cnTotalTax.toLocaleString('en-IN')})`,
+      });
+    }),
+    mapWithConcurrency(inputs.tallyDebitNoteFiles ?? [], 3, async (file) => {
+      const extracted = await extractTallyFile(file.buffer, file.fileName, 'debit_note', file.mimeType);
+      let dnTotalTax = 0;
+      for (const [m, val] of extracted.totalsByMonth.entries()) {
+        tallyPurchaseDnMap.set(m, addBreakdowns(tallyPurchaseDnMap.get(m) ?? emptyBreakdown(), val));
+        dnTotalTax = round2(dnTotalTax + val.igst + val.cgst + val.sgst);
+      }
+      if (extracted.items) tallyPurchaseItems.push(...extracted.items);
+      sources.push({
+        fileType: 'tally_debit_note',
+        fileName: file.fileName,
+        detectedMonths: extracted.detectedMonths,
+        targetSection: 'Credit/Debit Note As per Tally (Rows 60–71 Cols J–M) & Net ITC',
+        details: `${extracted.sheetName} · ${extracted.rowCount} Debit Note row(s) (Tax -₹${dnTotalTax.toLocaleString('en-IN')})`,
       });
     }),
     mapWithConcurrency(inputs.table8aFiles ?? [], 2, async (file) => {
@@ -5712,7 +5958,9 @@ export async function runGstExtractionPipeline(inputs: ExtractionInputs): Promis
     ...gstr2bMap.keys(),
     ...cdnr2bMap.keys(),
     ...tallySalesMap.keys(),
+    ...tallySalesCnMap.keys(),
     ...tallyPurchaseMap.keys(),
+    ...tallyPurchaseDnMap.keys(),
   ]);
 
   let targetMonths: string[];
@@ -5762,8 +6010,15 @@ export async function runGstExtractionPipeline(inputs: ExtractionInputs): Promis
     const g1 = gstr1Map.get(monthKey);
     const g2b = gstr2bMap.get(monthKey);
     const cdnr2b = cdnr2bMap.get(monthKey);
-    const tSales = tallySalesMap.get(monthKey);
-    const tPurchase = tallyPurchaseMap.get(monthKey);
+    const tSalesGross = tallySalesMap.get(monthKey);
+    const tSalesCn = tallySalesCnMap.get(monthKey);
+    const tPurchaseGross = tallyPurchaseMap.get(monthKey);
+    const tPurchaseDn = tallyPurchaseDnMap.get(monthKey);
+
+    const netSalesTally =
+      tSalesGross || tSalesCn
+        ? subtractBreakdowns(tSalesGross ?? emptyBreakdown(), tSalesCn ?? emptyBreakdown())
+        : null;
 
     return {
       monthKey,
@@ -5771,13 +6026,14 @@ export async function runGstExtractionPipeline(inputs: ExtractionInputs): Promis
       fyIndex: meta.fyIndex,
       salesGstr3b: g3b ? g3b.table31a : null,
       salesGstr1: g1 ? g1.totalLiabilityOutward : null,
-      salesTally: tSales ?? null,
+      salesTally: netSalesTally,
+      salesCreditNoteTally: tSalesCn ?? (tSalesGross ? emptyBreakdown() : null),
       inwardGstr2b: g2b ?? null,
       creditNote2b: g2b || cdnr2b ? cdnr2b ?? emptyBreakdown() : null,
       inwardGstr3bItc: g3b ? g3b.table4a5 : null,
       creditNote3bItc: g3b ? g3b.creditNoteItc : null,
-      purchaseTally: tPurchase ?? null,
-      creditNoteTally: tPurchase ? emptyBreakdown() : null,
+      purchaseTally: tPurchaseGross ?? (tPurchaseDn ? emptyBreakdown() : null),
+      creditNoteTally: tPurchaseDn ?? (tPurchaseGross ? emptyBreakdown() : null),
       rcmDeclared3b: g3b ? g3b.table31d : null,
       rcmClaimed3b: g3b ? g3b.table4a3 : null,
     };
@@ -5785,13 +6041,21 @@ export async function runGstExtractionPipeline(inputs: ExtractionInputs): Promis
 
   const variances: VarianceFlag[] = [];
   for (const m of months) {
+    const net2b =
+      m.inwardGstr2b || m.creditNote2b
+        ? subtractBreakdowns(m.inwardGstr2b ?? emptyBreakdown(), m.creditNote2b ?? emptyBreakdown())
+        : null;
+    const netTallyPurchase =
+      m.purchaseTally || m.creditNoteTally
+        ? subtractBreakdowns(m.purchaseTally ?? emptyBreakdown(), m.creditNoteTally ?? emptyBreakdown())
+        : null;
     const checks = [
       buildVariance(m.monthKey, m.monthLabel, 'Sales (GSTR-1 vs GSTR-3B)', m.salesGstr1, m.salesGstr3b, true),
       buildVariance(m.monthKey, m.monthLabel, 'Sales (GSTR-1 vs Tally)', m.salesGstr1, m.salesTally, true),
       buildVariance(m.monthKey, m.monthLabel, 'Sales (GSTR-3B vs Tally)', m.salesGstr3b, m.salesTally, true),
-      buildVariance(m.monthKey, m.monthLabel, 'ITC (GSTR-2B vs GSTR-3B)', m.inwardGstr2b, m.inwardGstr3bItc, false),
-      buildVariance(m.monthKey, m.monthLabel, 'Purchase Tax (GSTR-2B vs Tally)', m.inwardGstr2b, m.purchaseTally, true),
-      buildVariance(m.monthKey, m.monthLabel, 'Purchase Tax (GSTR-3B vs Tally)', m.inwardGstr3bItc, m.purchaseTally, false),
+      buildVariance(m.monthKey, m.monthLabel, 'ITC (GSTR-2B vs GSTR-3B)', net2b, m.inwardGstr3bItc, false),
+      buildVariance(m.monthKey, m.monthLabel, 'Purchase Tax (GSTR-2B vs Tally)', net2b, netTallyPurchase, true),
+      buildVariance(m.monthKey, m.monthLabel, 'Purchase Tax (GSTR-3B vs Tally)', m.inwardGstr3bItc, netTallyPurchase, false),
       buildVariance(m.monthKey, m.monthLabel, 'RCM (Declared vs Claimed)', m.rcmDeclared3b, m.rcmClaimed3b, false),
     ];
     for (const c of checks) {

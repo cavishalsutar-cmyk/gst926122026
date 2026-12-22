@@ -15,9 +15,11 @@ const SOURCE_TYPE_LABELS: Record<ParsedSourceInfo['fileType'], string> = {
   gstr2b_excel: '3. GSTR-2B Statement',
   tally_sales: '4. Tally Sales Register',
   tally_purchase: '5. Tally Purchase Register',
-  comparison_template: '6. Comparison Template',
-  table8a_register: '7. Table 8A Register',
-  gstr9_system: '8. GSTR-9 System Generated',
+  tally_credit_note: '6. Tally Credit Note (Outward CN)',
+  tally_debit_note: '7. Tally Debit Note (Inward DN)',
+  comparison_template: '8. Comparison Template',
+  table8a_register: '9. Table 8A Register',
+  gstr9_system: '10. GSTR-9 System Generated',
 };
 
 const MAPPING_RULES = [
@@ -37,7 +39,7 @@ const MAPPING_RULES = [
     section: 'Sales As per Tally',
     rows: 'Rows 7–18',
     cols: 'Cols Q–T (Protected: U)',
-    rule: 'Sum of monthly Sales, IGST, CGST, SGST from "Sales Register" (filtered by Date, excl. Grand Total)',
+    rule: 'Net monthly Sales (Sales Register minus Tally Credit Notes, excl. Grand Total)',
   },
   {
     section: 'GSTR-2B Inward Supply',
@@ -73,7 +75,7 @@ const MAPPING_RULES = [
     section: 'Credit Note As per Tally',
     rows: 'Rows 60–71',
     cols: 'Cols J–M (Protected: N)',
-    rule: '0.00 if no separate credit note register is provided',
+    rule: 'Tally Debit Note / Purchase Return register (deducted from Net Tally Purchase & matched vs 2B CDNR)',
   },
   {
     section: 'RCM Declared & Claimed in GSTR-3B',
@@ -96,6 +98,8 @@ export default function App() {
   const [gstr2bExcels, setGstr2bExcels] = useState<File[]>([]);
   const [tallySalesExcels, setTallySalesExcels] = useState<File[]>([]);
   const [tallyPurchaseExcels, setTallyPurchaseExcels] = useState<File[]>([]);
+  const [tallyCreditNoteFiles, setTallyCreditNoteFiles] = useState<File[]>([]);
+  const [tallyDebitNoteFiles, setTallyDebitNoteFiles] = useState<File[]>([]);
   const [comparisonTemplate, setComparisonTemplate] = useState<File[]>([]);
   const [table8aFiles, setTable8aFiles] = useState<File[]>([]);
   const [gstr9SystemFiles, setGstr9SystemFiles] = useState<File[]>([]);
@@ -154,6 +158,8 @@ export default function App() {
     gstr2bExcels.length +
     tallySalesExcels.length +
     tallyPurchaseExcels.length +
+    tallyCreditNoteFiles.length +
+    tallyDebitNoteFiles.length +
     table8aFiles.length +
     gstr9SystemFiles.length;
 
@@ -222,6 +228,8 @@ export default function App() {
       setGstr2bExcels([f2b]);
       setTallySalesExcels([fSales]);
       setTallyPurchaseExcels([fPurch]);
+      setTallyCreditNoteFiles([]);
+      setTallyDebitNoteFiles([]);
       setComparisonTemplate([fTpl]);
       setTable8aFiles([f8a]);
       setGstr9SystemFiles([f9sys]);
@@ -239,6 +247,8 @@ export default function App() {
     setGstr2bExcels([]);
     setTallySalesExcels([]);
     setTallyPurchaseExcels([]);
+    setTallyCreditNoteFiles([]);
+    setTallyDebitNoteFiles([]);
     setComparisonTemplate([]);
     setTable8aFiles([]);
     setGstr9SystemFiles([]);
@@ -263,6 +273,8 @@ export default function App() {
       gstr2bExcels.forEach((f) => formData.append('gstr2bFiles', f));
       tallySalesExcels.forEach((f) => formData.append('tallySalesFiles', f));
       tallyPurchaseExcels.forEach((f) => formData.append('tallyPurchaseFiles', f));
+      tallyCreditNoteFiles.forEach((f) => formData.append('tallyCreditNoteFiles', f));
+      tallyDebitNoteFiles.forEach((f) => formData.append('tallyDebitNoteFiles', f));
       table8aFiles.forEach((f) => formData.append('table8aFiles', f));
       gstr9SystemFiles.forEach((f) => formData.append('gstr9SystemFiles', f));
       if (comparisonTemplate[0]) {
@@ -326,6 +338,17 @@ export default function App() {
 
   const recomputeMonthVariances = (m: MonthlyGstRecord) => {
     const round2 = (n: number) => Math.round((n || 0) * 100) / 100;
+    const subB = (a: TaxBreakdown | null, b: TaxBreakdown | null): TaxBreakdown | null => {
+      if (!a && !b) return null;
+      return {
+        taxableValue: round2((a?.taxableValue ?? 0) - (b?.taxableValue ?? 0)),
+        igst: round2((a?.igst ?? 0) - (b?.igst ?? 0)),
+        cgst: round2((a?.cgst ?? 0) - (b?.cgst ?? 0)),
+        sgst: round2((a?.sgst ?? 0) - (b?.sgst ?? 0)),
+      };
+    };
+    const net2b = subB(m.inwardGstr2b, m.creditNote2b);
+    const netTallyPurchase = subB(m.purchaseTally, m.creditNoteTally);
     const checks: Array<{
       comparison: string;
       a: TaxBreakdown | null;
@@ -335,9 +358,9 @@ export default function App() {
       { comparison: 'Sales (GSTR-1 vs GSTR-3B)', a: m.salesGstr1, b: m.salesGstr3b, compareTaxable: true },
       { comparison: 'Sales (GSTR-1 vs Tally)', a: m.salesGstr1, b: m.salesTally, compareTaxable: true },
       { comparison: 'Sales (GSTR-3B vs Tally)', a: m.salesGstr3b, b: m.salesTally, compareTaxable: true },
-      { comparison: 'ITC (GSTR-2B vs GSTR-3B)', a: m.inwardGstr2b, b: m.inwardGstr3bItc, compareTaxable: false },
-      { comparison: 'Purchase Tax (GSTR-2B vs Tally)', a: m.inwardGstr2b, b: m.purchaseTally, compareTaxable: true },
-      { comparison: 'Purchase Tax (GSTR-3B vs Tally)', a: m.inwardGstr3bItc, b: m.purchaseTally, compareTaxable: false },
+      { comparison: 'ITC (GSTR-2B vs GSTR-3B)', a: net2b, b: m.inwardGstr3bItc, compareTaxable: false },
+      { comparison: 'Purchase Tax (GSTR-2B vs Tally)', a: net2b, b: netTallyPurchase, compareTaxable: true },
+      { comparison: 'Purchase Tax (GSTR-3B vs Tally)', a: m.inwardGstr3bItc, b: netTallyPurchase, compareTaxable: false },
       { comparison: 'RCM (Declared vs Claimed)', a: m.rcmDeclared3b, b: m.rcmClaimed3b, compareTaxable: false },
     ];
     return checks.flatMap((c) => {
@@ -617,7 +640,29 @@ export default function App() {
                 targetHint="Rows 60–71 · Cols C–F"
               />
               <UploadSlot
-                title="6. Comparision Sheet GST (.xlsx / .xls)"
+                title="6. Tally Credit Note (Outward CN)"
+                subtitle='Sales Return / Credit Note Register — deducts from Tally Sales & Output GST.'
+                accept=".xlsx,.xls,.csv,.pdf,application/pdf,text/csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/vnd.ms-excel"
+                formatLabel="Excel, CSV, or PDF"
+                multiple
+                files={tallyCreditNoteFiles}
+                onFilesChange={setTallyCreditNoteFiles}
+                targetHint="Less in Rows 7–18 · Q–T"
+                optional
+              />
+              <UploadSlot
+                title="7. Tally Debit Note (Inward DN)"
+                subtitle='Purchase Return / Debit Note Register — maps to Cols J–M & reduces Net Purchase ITC.'
+                accept=".xlsx,.xls,.csv,.pdf,application/pdf,text/csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/vnd.ms-excel"
+                formatLabel="Excel, CSV, or PDF"
+                multiple
+                files={tallyDebitNoteFiles}
+                onFilesChange={setTallyDebitNoteFiles}
+                targetHint="Rows 60–71 · Cols J–M"
+                optional
+              />
+              <UploadSlot
+                title="8. Comparision Sheet GST (.xlsx / .xls)"
                 subtitle='Preserves all formulas, styling, and layout on "Compairion Sheet -2025-26".'
                 accept=".xlsx,.xls,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/vnd.ms-excel"
                 formatLabel="Excel (.xlsx / .xls)"
@@ -628,7 +673,7 @@ export default function App() {
                 optional
               />
               <UploadSlot
-                title="7. Table 8A Register (GSTR-9)"
+                title="9. Table 8A Register (GSTR-9)"
                 subtitle='Extracts B2B, B2BA, CDNR, ISD, IMPG & Eligibility status for GSTR-9 Table 8A / 8D.'
                 accept=".xlsx,.xls,.csv,.pdf,application/pdf,text/csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/vnd.ms-excel"
                 formatLabel="Excel, CSV, or PDF"
@@ -639,7 +684,7 @@ export default function App() {
                 optional
               />
               <UploadSlot
-                title="8. GSTR-9 System Generated"
+                title="10. GSTR-9 System Generated"
                 subtitle='Extracts Portal System-Computed Tables 4N, 5M, 6A, 6O, 8A & Table 9 tax paid.'
                 accept=".pdf,.xlsx,.xls,.csv,application/pdf,text/csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/vnd.ms-excel"
                 formatLabel="PDF, Excel, or CSV"

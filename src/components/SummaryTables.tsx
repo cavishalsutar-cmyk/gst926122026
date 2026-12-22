@@ -44,10 +44,17 @@ const SALES_BLOCKS: BlockDefinition[] = [
   },
   {
     key: 'salesTally',
-    title: 'Sales As per Tally',
-    sourceRule: 'Sales Register monthly sum (excl. Grand Total)',
+    title: 'Sales As per Tally (Net)',
+    sourceRule: 'Sales Register minus Tally Credit Notes (excl. Grand Total)',
     excelCoords: 'Rows 7–18 · Cols Q–T (Total U)',
     firstColLabel: 'Sales',
+  },
+  {
+    key: 'salesCreditNoteTally',
+    title: 'Tally Credit Note Register (Less)',
+    sourceRule: 'Outward Sales Returns deducted to arrive at Net Tally Sales',
+    excelCoords: 'Netted in Rows 7–18 Cols Q–T',
+    firstColLabel: 'Taxable Value',
   },
 ];
 
@@ -93,8 +100,8 @@ const PURCHASE_RCM_BLOCKS: BlockDefinition[] = [
   },
   {
     key: 'creditNoteTally',
-    title: 'Credit Note As per Tally',
-    sourceRule: '0.00 if no separate credit note register',
+    title: 'Credit / Debit Note As per Tally (Less)',
+    sourceRule: 'Tally Debit Note / Purchase Return register (deducted from Purchase ITC)',
     excelCoords: 'Rows 60–71 · Cols J–M (Total N)',
     firstColLabel: 'Taxable Value',
   },
@@ -264,9 +271,9 @@ export const SummaryTables: React.FC<SummaryTablesProps> = ({
                                   type="number"
                                   step="0.01"
                                   value={cellNum ?? 0}
-                                  onChange={(e) =>
-                                    handleCellEdit(m.monthKey, block.key, val, prop, e.target.value)
-                                  }
+                                    onChange={(e) =>
+                                      handleCellEdit(m.monthKey, block.key, val ?? null, prop, e.target.value)
+                                    }
                                   className="w-28 text-right px-2 py-1 text-xs font-mono bg-white border border-slate-300 rounded focus:outline-none focus:border-teal-600"
                                 />
                               ) : (

@@ -144,6 +144,8 @@ export async function startServer(options: StartServerOptions = {}): Promise<{
     { name: 'gstr2bFiles', maxCount: 60 },
     { name: 'tallySalesFiles', maxCount: 60 },
     { name: 'tallyPurchaseFiles', maxCount: 60 },
+    { name: 'tallyCreditNoteFiles', maxCount: 60 },
+    { name: 'tallyDebitNoteFiles', maxCount: 60 },
     { name: 'table8aFiles', maxCount: 60 },
     { name: 'gstr9SystemFiles', maxCount: 30 },
     { name: 'gstr3bPdfs', maxCount: 60 },
@@ -189,6 +191,8 @@ export async function startServer(options: StartServerOptions = {}): Promise<{
         ...toInputFiles(files.tallyPurchaseFiles),
         ...toInputFiles(files.tallyPurchaseExcels),
       ];
+      const tallyCreditNoteFiles = toInputFiles(files.tallyCreditNoteFiles);
+      const tallyDebitNoteFiles = toInputFiles(files.tallyDebitNoteFiles);
       const table8aFiles = toInputFiles(files.table8aFiles);
       const gstr9SystemFiles = toInputFiles(files.gstr9SystemFiles);
       const templateFile = (files.comparisonTemplate || [])[0];
@@ -199,6 +203,8 @@ export async function startServer(options: StartServerOptions = {}): Promise<{
         gstr2bFiles.length === 0 &&
         tallySalesFiles.length === 0 &&
         tallyPurchaseFiles.length === 0 &&
+        tallyCreditNoteFiles.length === 0 &&
+        tallyDebitNoteFiles.length === 0 &&
         table8aFiles.length === 0 &&
         gstr9SystemFiles.length === 0
       ) {
@@ -214,6 +220,8 @@ export async function startServer(options: StartServerOptions = {}): Promise<{
         gstr2bFiles,
         tallySalesFiles,
         tallyPurchaseFiles,
+        tallyCreditNoteFiles,
+        tallyDebitNoteFiles,
         table8aFiles,
         gstr9SystemFiles,
       });

@@ -529,17 +529,17 @@ function appendDifferenceAndGrandTotalBlock(sheet: ExcelJS.Worksheet): void {
       },
     },
     {
-      label: 'Difference: ITC (GSTR-2B B2B minus GSTR-3B 4A5)',
+      label: 'Difference: ITC (GSTR-2B Net minus GSTR-3B 4A5)',
       isDiff: true,
       cols: {
         C: { formula: '0', result: 0 },
-        D: { formula: 'D37-D54', result: round2(sumVal('D', 37) - sumVal('D', 54)) },
-        E: { formula: 'E37-E54', result: round2(sumVal('E', 37) - sumVal('E', 54)) },
-        F: { formula: 'F37-F54', result: round2(sumVal('F', 37) - sumVal('F', 54)) },
+        D: { formula: '(D37-K37)-D54', result: round2(sumVal('D', 37) - sumVal('K', 37) - sumVal('D', 54)) },
+        E: { formula: '(E37-L37)-E54', result: round2(sumVal('E', 37) - sumVal('L', 37) - sumVal('E', 54)) },
+        F: { formula: '(F37-M37)-F54', result: round2(sumVal('F', 37) - sumVal('M', 37) - sumVal('F', 54)) },
       },
     },
     {
-      label: 'Grand Total: Purchase As per Tally',
+      label: 'Grand Total: Purchase As per Tally (Gross)',
       cols: {
         C: { formula: 'C72', result: sumVal('C', 72) },
         D: { formula: 'D72', result: sumVal('D', 72) },
@@ -548,13 +548,22 @@ function appendDifferenceAndGrandTotalBlock(sheet: ExcelJS.Worksheet): void {
       },
     },
     {
-      label: 'Difference: Purchase (GSTR-2B B2B minus Tally Purchase)',
+      label: 'Grand Total: Debit/Credit Note As per Tally (Less)',
+      cols: {
+        C: { formula: 'J72', result: sumVal('J', 72) },
+        D: { formula: 'K72', result: sumVal('K', 72) },
+        E: { formula: 'L72', result: sumVal('L', 72) },
+        F: { formula: 'M72', result: sumVal('M', 72) },
+      },
+    },
+    {
+      label: 'Difference: Net Purchase (2B Net minus Tally Net)',
       isDiff: true,
       cols: {
-        C: { formula: 'C37-C72', result: round2(sumVal('C', 37) - sumVal('C', 72)) },
-        D: { formula: 'D37-D72', result: round2(sumVal('D', 37) - sumVal('D', 72)) },
-        E: { formula: 'E37-E72', result: round2(sumVal('E', 37) - sumVal('E', 72)) },
-        F: { formula: 'F37-F72', result: round2(sumVal('F', 37) - sumVal('F', 72)) },
+        C: { formula: '(C37-J37)-(C72-J72)', result: round2((sumVal('C', 37) - sumVal('J', 37)) - (sumVal('C', 72) - sumVal('J', 72))) },
+        D: { formula: '(D37-K37)-(D72-K72)', result: round2((sumVal('D', 37) - sumVal('K', 37)) - (sumVal('D', 72) - sumVal('K', 72))) },
+        E: { formula: '(E37-L37)-(E72-L72)', result: round2((sumVal('E', 37) - sumVal('L', 37)) - (sumVal('E', 72) - sumVal('L', 72))) },
+        F: { formula: '(F37-M37)-(F72-M72)', result: round2((sumVal('F', 37) - sumVal('M', 37)) - (sumVal('F', 72) - sumVal('M', 72))) },
       },
     },
     {
@@ -636,14 +645,27 @@ function writeVarianceAndGrandTotalsSheet(
     return { taxableValue: round2(taxableValue), igst: round2(igst), cgst: round2(cgst), sgst: round2(sgst) };
   };
 
+  const tallySalesCnSum = sumField((m) => m.salesCreditNoteTally ?? null);
+  const tallyPurchGrossSum = sumField((m) => m.purchaseTally);
+  const tallyPurchDnSum = sumField((m) => m.creditNoteTally);
+  const netPurchTallySum: TaxBreakdown = {
+    taxableValue: round2(tallyPurchGrossSum.taxableValue - tallyPurchDnSum.taxableValue),
+    igst: round2(tallyPurchGrossSum.igst - tallyPurchDnSum.igst),
+    cgst: round2(tallyPurchGrossSum.cgst - tallyPurchDnSum.cgst),
+    sgst: round2(tallyPurchGrossSum.sgst - tallyPurchDnSum.sgst),
+  };
+
   const grandSections: Array<{ label: string; val: TaxBreakdown }> = [
     { label: 'Sales As per GSTR-3B (Table 3.1a)', val: sumField((m) => m.salesGstr3b) },
     { label: 'Sales As per GSTR-1 (Outward Liability)', val: sumField((m) => m.salesGstr1) },
-    { label: 'Sales As per Tally (Sales Register)', val: sumField((m) => m.salesTally) },
+    { label: 'Less: Tally Credit Note Register (Outward CN)', val: tallySalesCnSum },
+    { label: 'Net Sales As per Tally (Sales - Credit Notes)', val: sumField((m) => m.salesTally) },
     { label: 'GSTR-2B Inward Supply (B2B)', val: sumField((m) => m.inwardGstr2b) },
     { label: 'Credit Note As per 2B Portal (CDNR)', val: sumField((m) => m.creditNote2b) },
     { label: 'GSTR-3B Inward Supply ITC (Table 4A5)', val: sumField((m) => m.inwardGstr3bItc) },
-    { label: 'Purchase As per Tally (Purchase Register)', val: sumField((m) => m.purchaseTally) },
+    { label: 'Purchase As per Tally (Gross Purchase Register)', val: tallyPurchGrossSum },
+    { label: 'Less: Tally Debit/Credit Note (Purchase Return)', val: tallyPurchDnSum },
+    { label: 'Net Purchase As per Tally (Purchase - DN)', val: netPurchTallySum },
     { label: 'RCM Declared in GSTR-3B (Table 3.1d)', val: sumField((m) => m.rcmDeclared3b) },
     { label: 'RCM Claimed in GSTR-3B (Table 4A3)', val: sumField((m) => m.rcmClaimed3b) },
   ];
@@ -1070,12 +1092,14 @@ function writeOutwardSalesRecoSheet(wb: ExcelJS.Workbook, months: MonthlyGstReco
     const d3tTaxb = round2(g3Taxb - tTaxb);
     const d3tTax = round2(g3Tax - tTax);
 
+    const salesCnTax = taxSum(m.salesCreditNoteTally ?? null);
+    const cnSuffix = salesCnTax > 0 ? ` (after Tally CN -₹${salesCnTax.toLocaleString('en-IN')})` : '';
     const hasDiff = Math.abs(d13bTax) > 10 || Math.abs(d1tTax) > 10 || Math.abs(d3tTax) > 10;
-    const note = !hasDiff
+    const note = (!hasDiff
       ? 'Aligned for Table 4'
       : d13bTax > 10
         ? 'GSTR-1 > 3B: Verify Table 10/11 or DRC-03'
-        : 'Outward variance — verify Table 4 vs 9';
+        : 'Outward variance — verify Table 4 vs 9') + cnSuffix;
     const bg = hasDiff ? 'FFFFFBEB' : undefined;
 
     s.getCell(`B${r}`).value = m.monthLabel;
@@ -1158,9 +1182,9 @@ function writeItcRcmRecoSheet(
     '2B Net ITC Tax',
     '3B ITC Claimed (4A5)',
     'Diff ITC (2B Net - 3B)',
-    'Tally Purchase Taxable',
-    'Tally Purchase Tax',
-    'Diff Pur. Tax (2B Net - Tally)',
+    'Tally Purchase Net Taxable',
+    'Tally Purchase Net Tax',
+    'Diff Pur. Tax (2B Net - Tally Net)',
     'RCM Declared (3.1d) Tax',
     'RCM Claimed (4A3) Tax',
     'RCM Diff (Decl - Claim)',
@@ -1182,8 +1206,8 @@ function writeItcRcmRecoSheet(
     const net2bTax = round2(b2bTax - cdnrTax);
     const itc3bTax = taxSum(m.inwardGstr3bItc);
     const itcDiff = round2(net2bTax - itc3bTax);
-    const purTaxb = m.purchaseTally?.taxableValue ?? 0;
-    const purTax = taxSum(m.purchaseTally);
+    const purTaxb = round2((m.purchaseTally?.taxableValue ?? 0) - (m.creditNoteTally?.taxableValue ?? 0));
+    const purTax = round2(taxSum(m.purchaseTally) - taxSum(m.creditNoteTally));
     const purDiff = round2(net2bTax - purTax);
     const rcmDecl = taxSum(m.rcmDeclared3b);
     const rcmClaim = taxSum(m.rcmClaimed3b);
