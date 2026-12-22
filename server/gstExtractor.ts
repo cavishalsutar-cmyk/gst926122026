@@ -1896,89 +1896,351 @@ function formatExcelDateScalar(raw: unknown): string {
   return String(raw).trim();
 }
 
+function findGstr2bNoteAndFlagsCols(
+  rows: unknown[][],
+  headerRowIdx: number,
+): { noteTypeCol: number; itcAvailCol: number; rcmCol: number } {
+  let noteTypeCol = -1;
+  let itcAvailCol = -1;
+  let rcmCol = -1;
+  for (let r = Math.max(0, headerRowIdx - 1); r <= Math.min(rows.length - 1, headerRowIdx + 1); r++) {
+    const row = rows[r] || [];
+    for (let c = 0; c < row.length; c++) {
+      const cell = normalizeHeaderCell(row[c]);
+      if (!cell || cell.length > 60) continue;
+      // Rightmost Note/Document type column wins (so Revised Note type beats Original Note type in B2B-CDNRA)
+      if (cell === 'note type' || cell.includes('note type') || cell === 'document type' || cell === 'doc type') {
+        noteTypeCol = c;
+      }
+      if (
+        itcAvailCol === -1 &&
+        (cell.includes('itc avail') || cell.includes('eligib') || cell === 'status' || cell.includes('itc status'))
+      ) {
+        itcAvailCol = c;
+      }
+      if (rcmCol === -1 && (cell.includes('reverse charge') || cell === 'rcm')) {
+        rcmCol = c;
+      }
+    }
+  }
+  return { noteTypeCol, itcAvailCol, rcmCol };
+}
+
+type Gstr2bSectionMode = 'b2b' | 'cdnr' | 'dn';
+
+interface Gstr2bSheetAccum {
+  b2bByMonth: Map<string, TaxBreakdown>;
+  cdnrByMonth: Map<string, TaxBreakdown>;
+  b2bRows: number;
+  cdnrRows: number;
+  headerFound: boolean;
+  b2bItems: ExtractedInvoiceRow[];
+  cdnrItems: ExtractedInvoiceRow[];
+}
+
+function emptyGstr2bAccum(): Gstr2bSheetAccum {
+  return {
+    b2bByMonth: new Map<string, TaxBreakdown>(),
+    cdnrByMonth: new Map<string, TaxBreakdown>(),
+    b2bRows: 0,
+    cdnrRows: 0,
+    headerFound: false,
+    b2bItems: [],
+    cdnrItems: [],
+  };
+}
+
+function pushGstr2bClassifiedRow(
+  row: unknown[],
+  cols: {
+    taxableCol: number;
+    igstCol: number;
+    cgstCol: number;
+    sgstCol: number;
+    periodCol: number;
+    gstinCol: number;
+    partyCol: number;
+    docNoCol: number;
+    dateCol: number;
+    noteTypeCol: number;
+    itcAvailCol: number;
+    rcmCol: number;
+  },
+  opts: {
+    sectionMode: Gstr2bSectionMode;
+    defaultMonth: string;
+    activeFy: FinancialYearRange;
+    fileName?: string;
+    fallbackMonthKey?: string;
+    allowDateFallback: boolean;
+  },
+  acc: Gstr2bSheetAccum,
+): void {
+  const itcAvailVal = cols.itcAvailCol >= 0 ? normalizeHeaderCell(row[cols.itcAvailCol]) : '';
+  if (
+    itcAvailVal === 'no' ||
+    itcAvailVal === 'n' ||
+    itcAvailVal.includes('ineligible') ||
+    itcAvailVal.includes('not available')
+  ) {
+    return;
+  }
+
+  // Supplies attracting Reverse Charge belong to GSTR-3B 4(A)(3), not All other ITC 4(A)(5)
+  const rcmVal = cols.rcmCol >= 0 ? normalizeHeaderCell(row[cols.rcmCol]) : '';
+  if (rcmVal === 'yes' || rcmVal === 'y') {
+    return;
+  }
+
+  const taxable = cols.taxableCol >= 0 ? parseNumeric(row[cols.taxableCol]) : 0;
+  const igst = cols.igstCol >= 0 ? parseNumeric(row[cols.igstCol]) : 0;
+  const cgst = cols.cgstCol >= 0 ? parseNumeric(row[cols.cgstCol]) : 0;
+  const sgst = cols.sgstCol >= 0 ? parseNumeric(row[cols.sgstCol]) : 0;
+
+  if (taxable === 0 && igst === 0 && cgst === 0 && sgst === 0) return;
+
+  let rowMonth = opts.defaultMonth;
+  if (cols.periodCol >= 0 && row[cols.periodCol] !== '' && row[cols.periodCol] !== null && row[cols.periodCol] !== undefined) {
+    const parsedCellMonth = normalizeMonthKey(row[cols.periodCol], opts.activeFy);
+    if (parsedCellMonth) {
+      rowMonth = adjustIndianFyMonthKey(parsedCellMonth, { fileName: opts.fileName, fallbackMonthKey: opts.fallbackMonthKey });
+    }
+  } else if (
+    opts.allowDateFallback &&
+    cols.dateCol >= 0 &&
+    row[cols.dateCol] !== '' &&
+    row[cols.dateCol] !== null &&
+    row[cols.dateCol] !== undefined
+  ) {
+    const parsedDateMonth = normalizeMonthKey(row[cols.dateCol], opts.activeFy);
+    if (parsedDateMonth) {
+      rowMonth = adjustIndianFyMonthKey(parsedDateMonth, { fileName: opts.fileName, fallbackMonthKey: opts.fallbackMonthKey });
+    }
+  }
+
+  // Route Debit Notes (adds to Input ITC) vs Credit Notes (minuses from ITC)
+  const noteTypeVal = cols.noteTypeCol >= 0 ? normalizeHeaderCell(row[cols.noteTypeCol]) : '';
+  const explicitlyDebit =
+    noteTypeVal.includes('debit') || noteTypeVal === 'dn' || noteTypeVal === 'd' || noteTypeVal === 'db';
+  const explicitlyCredit =
+    noteTypeVal.includes('credit') || noteTypeVal === 'cn' || noteTypeVal === 'c' || noteTypeVal === 'cr';
+
+  let isCredit = false;
+  if (explicitlyDebit || opts.sectionMode === 'dn') {
+    isCredit = false;
+  } else if (explicitlyCredit || opts.sectionMode === 'cdnr') {
+    isCredit = true;
+  }
+
+  const item: ExtractedInvoiceRow = {
+    monthKey: rowMonth,
+    docNo: cols.docNoCol >= 0 ? String(row[cols.docNoCol] ?? '').trim() : '',
+    date: cols.dateCol >= 0 ? formatExcelDateScalar(row[cols.dateCol]) : '',
+    partyName: cols.partyCol >= 0 ? String(row[cols.partyCol] ?? '').trim() : '',
+    gstin: cols.gstinCol >= 0 ? String(row[cols.gstinCol] ?? '').trim().toUpperCase() : '',
+    voucherType: explicitlyDebit || opts.sectionMode === 'dn' ? 'Debit Note' : isCredit ? 'Credit Note' : 'Invoice',
+    isCreditNote: isCredit,
+    taxableValue: round2(taxable),
+    igst: round2(igst),
+    cgst: round2(cgst),
+    sgst: round2(sgst),
+  };
+
+  if (isCredit) {
+    const prev = acc.cdnrByMonth.get(rowMonth) ?? emptyBreakdown();
+    acc.cdnrByMonth.set(rowMonth, addBreakdowns(prev, { taxableValue: taxable, igst, cgst, sgst }));
+    acc.cdnrItems.push(item);
+    acc.cdnrRows++;
+  } else {
+    const prev = acc.b2bByMonth.get(rowMonth) ?? emptyBreakdown();
+    acc.b2bByMonth.set(rowMonth, addBreakdowns(prev, { taxableValue: taxable, igst, cgst, sgst }));
+    acc.b2bItems.push(item);
+    acc.b2bRows++;
+  }
+}
+
 function sumGstr2bSheet(
   sheet: XLSX.WorkSheet | null,
   fallbackMonthKey?: string,
   fileName?: string,
   sheetName?: string,
-  isCreditNoteSheet = false,
-): { totalsByMonth: Map<string, TaxBreakdown>; rowCount: number; headerFound: boolean; items: ExtractedInvoiceRow[] } {
-  const totalsByMonth = new Map<string, TaxBreakdown>();
-  const items: ExtractedInvoiceRow[] = [];
-  if (!sheet) return { totalsByMonth, rowCount: 0, headerFound: false, items };
+  sectionMode: Gstr2bSectionMode = 'b2b',
+  acc: Gstr2bSheetAccum = emptyGstr2bAccum(),
+): Gstr2bSheetAccum {
+  if (!sheet) return acc;
 
   const rows = XLSX.utils.sheet_to_json<unknown[]>(sheet, { header: 1, raw: true, defval: '' });
-  if (rows.length <= 1) {
-    return { totalsByMonth, rowCount: 0, headerFound: false, items };
-  }
+  if (rows.length <= 1) return acc;
 
   const { headerRowIdx, taxableCol, igstCol, cgstCol, sgstCol, periodCol } = findGstr2bHeaderAndCols(rows);
   if (taxableCol === -1 && igstCol === -1 && cgstCol === -1 && sgstCol === -1) {
-    return { totalsByMonth, rowCount: 0, headerFound: false, items };
+    return acc;
   }
 
+  acc.headerFound = true;
   const { gstinCol, partyCol, docNoCol, dateCol } = findPortalMetadataCols(rows, headerRowIdx);
+  const { noteTypeCol, itcAvailCol, rcmCol } = findGstr2bNoteAndFlagsCols(rows, headerRowIdx);
 
-  // Start scanning right after the detected header row; blank rows, subheaders, and (1)/(2)/... rows are skipped safely below.
   const startRow = Math.max(1, headerRowIdx + 1);
-
   const sheetPeriod = extractPeriodFromRows(rows, startRow, sheetName, fileName);
   const activeFy = sheetPeriod.fy ?? DEFAULT_FY_2025_26;
   const defaultMonth =
     sheetPeriod.monthKey || fallbackMonthKey || extractMonthFromFileName(fileName, activeFy) || '2025-04';
-
-  let rowCount = 0;
+  const allowDateFallback = !sheetPeriod.monthKey && !fallbackMonthKey;
 
   for (let r = startRow; r < rows.length; r++) {
     const row = rows[r] || [];
     if (row.every((v) => v === '' || v === null || v === undefined)) continue;
     if (isTotalOrColumnNumberRow(row)) continue;
 
-    const taxable = taxableCol >= 0 ? parseNumeric(row[taxableCol]) : 0;
-    const igst = igstCol >= 0 ? parseNumeric(row[igstCol]) : 0;
-    const cgst = cgstCol >= 0 ? parseNumeric(row[cgstCol]) : 0;
-    const sgst = sgstCol >= 0 ? parseNumeric(row[sgstCol]) : 0;
-
-    if (taxable === 0 && igst === 0 && cgst === 0 && sgst === 0) continue;
-
-    let rowMonth = defaultMonth;
-    if (periodCol >= 0 && row[periodCol] !== '' && row[periodCol] !== null && row[periodCol] !== undefined) {
-      const parsedCellMonth = normalizeMonthKey(row[periodCol], activeFy);
-      if (parsedCellMonth) {
-        rowMonth = adjustIndianFyMonthKey(parsedCellMonth, { fileName, fallbackMonthKey });
-      }
-    } else if (
-      !sheetPeriod.monthKey &&
-      !fallbackMonthKey &&
-      dateCol >= 0 &&
-      row[dateCol] !== '' &&
-      row[dateCol] !== null &&
-      row[dateCol] !== undefined
-    ) {
-      const parsedDateMonth = normalizeMonthKey(row[dateCol], activeFy);
-      if (parsedDateMonth) {
-        rowMonth = adjustIndianFyMonthKey(parsedDateMonth, { fileName, fallbackMonthKey });
-      }
-    }
-
-    const prev = totalsByMonth.get(rowMonth) ?? emptyBreakdown();
-    totalsByMonth.set(rowMonth, addBreakdowns(prev, { taxableValue: taxable, igst, cgst, sgst }));
-    items.push({
-      monthKey: rowMonth,
-      docNo: docNoCol >= 0 ? String(row[docNoCol] ?? '').trim() : '',
-      date: dateCol >= 0 ? formatExcelDateScalar(row[dateCol]) : '',
-      partyName: partyCol >= 0 ? String(row[partyCol] ?? '').trim() : '',
-      gstin: gstinCol >= 0 ? String(row[gstinCol] ?? '').trim().toUpperCase() : '',
-      isCreditNote: isCreditNoteSheet,
-      taxableValue: round2(taxable),
-      igst: round2(igst),
-      cgst: round2(cgst),
-      sgst: round2(sgst),
-    });
-    rowCount++;
+    pushGstr2bClassifiedRow(
+      row,
+      { taxableCol, igstCol, cgstCol, sgstCol, periodCol, gstinCol, partyCol, docNoCol, dateCol, noteTypeCol, itcAvailCol, rcmCol },
+      { sectionMode, defaultMonth, activeFy, fileName, fallbackMonthKey, allowDateFallback },
+      acc,
+    );
   }
 
-  return { totalsByMonth, rowCount, headerFound: true, items };
+  return acc;
+}
+
+function sumCombinedGstr2bSheetRows(
+  rows: unknown[][],
+  fallbackMonthKey?: string,
+  fileName?: string,
+): Gstr2bSheetAccum | null {
+  const topLines = rows.slice(0, 350).map((r) => (r || []).map((c) => normalizeHeaderCell(c)).join(' '));
+  const looksCombinedPortal =
+    topLines.some((l) => l.includes('gstr-2b data entry instructions') || l.includes('form summary - itc available')) &&
+    rows.some((r) => {
+      const l = (r || []).map((c) => normalizeHeaderCell(c)).join(' ');
+      return (
+        l.includes('taxable inward supplies received from registered') ||
+        l.includes('debit/credit notes (original)') ||
+        l.includes('debit notes (original)')
+      );
+    });
+
+  if (!looksCombinedPortal) return null;
+
+  const acc = emptyGstr2bAccum();
+  const topPeriod = extractPeriodFromRows(rows, Math.min(25, rows.length), undefined, fileName);
+  const activeFy = topPeriod.fy ?? DEFAULT_FY_2025_26;
+  const defaultMonth =
+    topPeriod.monthKey || fallbackMonthKey || extractMonthFromFileName(fileName, activeFy) || '2025-04';
+
+  let mode: Gstr2bSectionMode | 'skip' = 'skip';
+  let activeCols: {
+    taxableCol: number;
+    igstCol: number;
+    cgstCol: number;
+    sgstCol: number;
+    periodCol: number;
+    gstinCol: number;
+    partyCol: number;
+    docNoCol: number;
+    dateCol: number;
+    noteTypeCol: number;
+    itcAvailCol: number;
+    rcmCol: number;
+  } | null = null;
+
+  for (let r = 0; r < rows.length; r++) {
+    const row = rows[r] || [];
+    if (row.every((v) => v === '' || v === null || v === undefined)) continue;
+
+    const firstCells = row
+      .slice(0, 4)
+      .map((v) => normalizeHeaderCell(v))
+      .filter(Boolean);
+    const firstJoined = firstCells.join(' ');
+
+    if (
+      firstJoined.includes('gstr-2b data entry instructions') ||
+      firstJoined.includes('form summary') ||
+      firstJoined.includes('itc reversed') ||
+      firstJoined.includes('itc rejected') ||
+      firstJoined.includes('itc not available') ||
+      firstJoined.includes('documents reported by eco') ||
+      firstJoined.includes('amendments to documents reported by eco') ||
+      firstJoined.includes('isd credits') ||
+      firstJoined.includes('amendments isd credits') ||
+      firstJoined.includes('import of goods')
+    ) {
+      mode = 'skip';
+      activeCols = null;
+      continue;
+    }
+
+    if (
+      firstJoined.includes('taxable inward supplies received from registered') ||
+      firstJoined.includes('amendments to previously filed invoices by supplier')
+    ) {
+      mode = 'b2b';
+      activeCols = null;
+      continue;
+    }
+
+    if (
+      firstJoined.includes('debit/credit notes (original)') ||
+      firstJoined.includes('amendments to previously filed credit/debit notes')
+    ) {
+      mode = 'cdnr';
+      activeCols = null;
+      continue;
+    }
+
+    if (
+      firstJoined.includes('debit notes (original)') ||
+      firstJoined.includes('amendments to previously filed debit notes')
+    ) {
+      mode = 'dn';
+      activeCols = null;
+      continue;
+    }
+
+    if (mode === 'skip') continue;
+
+    // Detect 1-row or 2-row merged table header inside active section
+    if (!activeCols) {
+      const slice2 = rows.slice(r, Math.min(rows.length, r + 2));
+      const hdr = findGstr2bHeaderAndCols(slice2);
+      if (hdr.taxableCol >= 0 || hdr.igstCol >= 0 || hdr.cgstCol >= 0 || hdr.sgstCol >= 0) {
+        const meta = findPortalMetadataCols(slice2, hdr.headerRowIdx);
+        const flags = findGstr2bNoteAndFlagsCols(slice2, hdr.headerRowIdx);
+        activeCols = {
+          taxableCol: hdr.taxableCol,
+          igstCol: hdr.igstCol,
+          cgstCol: hdr.cgstCol,
+          sgstCol: hdr.sgstCol,
+          periodCol: hdr.periodCol,
+          ...meta,
+          ...flags,
+        };
+        acc.headerFound = true;
+        r += hdr.headerRowIdx;
+      }
+      continue;
+    }
+
+    if (isTotalOrColumnNumberRow(row)) continue;
+
+    pushGstr2bClassifiedRow(
+      row,
+      activeCols,
+      {
+        sectionMode: mode,
+        defaultMonth,
+        activeFy,
+        fileName,
+        fallbackMonthKey,
+        allowDateFallback: false,
+      },
+      acc,
+    );
+  }
+
+  return acc.headerFound ? acc : null;
 }
 
 function tryGstr2bItcAvailableSummary(
@@ -2155,19 +2417,22 @@ function tryDeterministicGstr2bPdf(
       const nums = extractTrailingPdfNumbers(line);
       if (nums.length >= 4) {
         const val = pickGstr1RowNumbers(nums, nums.length >= 6);
+        const rowIsDebit = /\bdebit\s*note\b/i.test(lower);
+        const rowIsCredit = !rowIsDebit && (/\bcredit\s*note\b/i.test(lower) || sectionIsCdnr);
         const item: ExtractedInvoiceRow = {
           monthKey,
           docNo: '',
           date: '',
           partyName: line.slice(gMatch.index! + 15, gMatch.index! + 55).replace(/\d.*$/, '').trim() || gMatch[0],
           gstin: gMatch[0],
-          isCreditNote: sectionIsCdnr,
+          voucherType: rowIsDebit ? 'Debit Note' : rowIsCredit ? 'Credit Note' : 'Invoice',
+          isCreditNote: rowIsCredit,
           taxableValue: Math.abs(val.taxableValue),
           igst: Math.abs(val.igst),
           cgst: Math.abs(val.cgst),
           sgst: Math.abs(val.sgst),
         };
-        if (sectionIsCdnr) {
+        if (rowIsCredit) {
           cdnrItems.push(item);
           cdnrSum = addBreakdowns(cdnrSum, item);
           cdnrHits++;
@@ -2311,59 +2576,73 @@ export async function extractGstr2bFile(
     else if (fromFile && !readmePeriod) readmePeriod = fromFile;
   }
 
-  const isCdnrCsv = isSingleSheetCsv && fileName.toLowerCase().includes('cdnr');
+  const isCdnrFileHint = isSingleSheetCsv && fileName.toLowerCase().includes('cdnr');
+  const acc = emptyGstr2bAccum();
 
-  let b2bSheetName: string | undefined;
-  let b2bSheet: XLSX.WorkSheet | null = null;
-  if (!isCdnrCsv) {
-    const exactB2bName =
-      workbook.SheetNames.find((n) => n.trim().toLowerCase() === 'b2b') ||
-      workbook.SheetNames.find((n) => {
-        const l = n.trim().toLowerCase();
-        return l.includes('b2b') && !l.includes('cdnr') && !l.includes('b2ba') && !l.includes('isd') && !l.includes('impg');
-      }) ||
-      (isSingleSheetCsv ? workbook.SheetNames[0] : undefined);
-
-    if (exactB2bName) {
-      b2bSheetName = exactB2bName;
-      b2bSheet = workbook.Sheets[exactB2bName];
-    } else {
-      // Multi-sheet file without "B2B" tab name: scan candidate sheets for B2B-style columns
-      for (const name of workbook.SheetNames) {
-        const lower = name.trim().toLowerCase();
-        if (
-          lower === 'read me' ||
-          lower.includes('cdnr') ||
-          lower.includes('not available') ||
-          lower.includes('reversal')
-        ) {
-          continue;
-        }
-        const rows = XLSX.utils.sheet_to_json<unknown[]>(workbook.Sheets[name], { header: 1, raw: true, defval: '' });
-        const cols = findGstr2bHeaderAndCols(rows);
-        if (cols.taxableCol >= 0 && (cols.igstCol >= 0 || cols.cgstCol >= 0 || cols.sgstCol >= 0)) {
-          b2bSheetName = name;
-          b2bSheet = workbook.Sheets[name];
-          break;
-        }
-      }
+  // Check if single-sheet CSV / Excel contains all GSTR-2B sections stacked vertically
+  if (isSingleSheetCsv && workbook.SheetNames[0]) {
+    const firstRows = XLSX.utils.sheet_to_json<unknown[]>(workbook.Sheets[workbook.SheetNames[0]], {
+      header: 1,
+      raw: true,
+      defval: '',
+    });
+    const combinedAcc = sumCombinedGstr2bSheetRows(firstRows, readmePeriod, fileName);
+    if (combinedAcc) {
+      const monthSet = new Set<string>([...combinedAcc.b2bByMonth.keys(), ...combinedAcc.cdnrByMonth.keys()]);
+      if (monthSet.size === 0 && readmePeriod) monthSet.add(readmePeriod);
+      return {
+        b2bByMonth: combinedAcc.b2bByMonth,
+        cdnrByMonth: combinedAcc.cdnrByMonth,
+        b2bRows: combinedAcc.b2bRows,
+        cdnrRows: combinedAcc.cdnrRows,
+        detectedMonths: Array.from(monthSet).sort(),
+        b2bItems: combinedAcc.b2bItems,
+        cdnrItems: combinedAcc.cdnrItems,
+      };
     }
   }
 
-  const cdnrSheetName = isCdnrCsv
-    ? workbook.SheetNames[0]
-    : workbook.SheetNames.find((n) => n.trim().toLowerCase() === 'b2b-cdnr') ||
-      workbook.SheetNames.find((n) => {
-        const l = n.trim().toLowerCase();
-        return l.includes('cdnr') && !l.includes('cdnra');
-      });
-  const cdnrSheet = cdnrSheetName ? workbook.Sheets[cdnrSheetName] : null;
+  // Scan all eligible portal ITC-available tabs (B2B, B2BA, B2B-DNR, B2B-DNRA, B2B-CDNR, B2B-CDNRA)
+  for (const sheetName of workbook.SheetNames) {
+    const lower = sheetName.trim().toLowerCase();
+    if (
+      lower === 'read me' ||
+      lower.includes('instruction') ||
+      lower.includes('itc available') ||
+      lower.includes('not available') ||
+      lower.includes('reversal') ||
+      lower.includes('rejected') ||
+      lower.startsWith('eco') ||
+      lower.startsWith('isd') ||
+      lower.startsWith('imp')
+    ) {
+      continue;
+    }
 
-  let b2bRes = sumGstr2bSheet(b2bSheet, readmePeriod, fileName, b2bSheetName, false);
-  const cdnrRes = sumGstr2bSheet(cdnrSheet, readmePeriod, fileName, cdnrSheetName, true);
+    let mode: Gstr2bSectionMode | null = null;
+    if (lower.includes('cdnr')) {
+      mode = 'cdnr';
+    } else if (lower.includes('dnr')) {
+      mode = 'dn';
+    } else if (lower === 'b2b' || lower === 'b2ba' || (lower.includes('b2b') && !lower.includes('reversal') && !lower.includes('rejected'))) {
+      mode = 'b2b';
+    } else if (isSingleSheetCsv) {
+      mode = isCdnrFileHint ? 'cdnr' : 'b2b';
+    } else {
+      const rows = XLSX.utils.sheet_to_json<unknown[]>(workbook.Sheets[sheetName], { header: 1, raw: true, defval: '' });
+      const cols = findGstr2bHeaderAndCols(rows);
+      if (cols.taxableCol >= 0 && (cols.igstCol >= 0 || cols.cgstCol >= 0 || cols.sgstCol >= 0)) {
+        mode = 'b2b';
+      }
+    }
 
-  // If no B2B sheet/headers found at all, check "ITC Available" summary sheet
-  if (!b2bRes.headerFound && b2bRes.rowCount === 0) {
+    if (mode) {
+      sumGstr2bSheet(workbook.Sheets[sheetName], readmePeriod, fileName, sheetName, mode, acc);
+    }
+  }
+
+  // If no detail sheet/headers found at all, check "ITC Available" summary sheet
+  if (!acc.headerFound && acc.b2bRows === 0 && acc.cdnrRows === 0) {
     const itcAvailName = workbook.SheetNames.find((n) => n.trim().toLowerCase().includes('itc available'));
     if (itcAvailName) {
       const itcRes = tryGstr2bItcAvailableSummary(
@@ -2373,24 +2652,27 @@ export async function extractGstr2bFile(
         itcAvailName,
       );
       if (itcRes.rowCount > 0) {
-        b2bRes = { ...itcRes, headerFound: true, items: [] };
+        for (const [m, val] of itcRes.totalsByMonth.entries()) {
+          acc.b2bByMonth.set(m, addBreakdowns(acc.b2bByMonth.get(m) ?? emptyBreakdown(), val));
+        }
+        acc.b2bRows = itcRes.rowCount;
       }
     }
   }
 
-  const monthSet = new Set<string>([...b2bRes.totalsByMonth.keys(), ...cdnrRes.totalsByMonth.keys()]);
+  const monthSet = new Set<string>([...acc.b2bByMonth.keys(), ...acc.cdnrByMonth.keys()]);
   if (monthSet.size === 0 && readmePeriod) {
     monthSet.add(readmePeriod);
   }
 
   return {
-    b2bByMonth: b2bRes.totalsByMonth,
-    cdnrByMonth: cdnrRes.totalsByMonth,
-    b2bRows: b2bRes.rowCount,
-    cdnrRows: cdnrRes.rowCount,
+    b2bByMonth: acc.b2bByMonth,
+    cdnrByMonth: acc.cdnrByMonth,
+    b2bRows: acc.b2bRows,
+    cdnrRows: acc.cdnrRows,
     detectedMonths: Array.from(monthSet).sort(),
-    b2bItems: isCdnrCsv ? [] : b2bRes.items,
-    cdnrItems: isCdnrCsv ? b2bRes.items : cdnrRes.items,
+    b2bItems: acc.b2bItems,
+    cdnrItems: acc.cdnrItems,
   };
 }
 
