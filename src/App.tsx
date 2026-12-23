@@ -419,7 +419,9 @@ export default function App() {
 
   const handleUpdateRecord = (
     monthKey: string,
-    field: keyof Omit<MonthlyGstRecord, 'monthKey' | 'monthLabel' | 'fyIndex'>,
+    field: {
+      [K in keyof MonthlyGstRecord]-?: NonNullable<MonthlyGstRecord[K]> extends TaxBreakdown ? K : never;
+    }[keyof MonthlyGstRecord],
     next: TaxBreakdown,
   ) => {
     setResult((prev) => {
@@ -470,6 +472,9 @@ export default function App() {
       }
       if (result.transactionMismatches) {
         formData.append('transactionMismatches', JSON.stringify(result.transactionMismatches));
+      }
+      if (result.gstr9HsnOutward) {
+        formData.append('gstr9HsnOutward', JSON.stringify(result.gstr9HsnOutward));
       }
       if (comparisonTemplate[0]) {
         formData.append('comparisonTemplate', comparisonTemplate[0]);
@@ -1009,6 +1014,8 @@ export default function App() {
               table8aRegister={result.table8aRegister}
               gstr9RecoLines={result.gstr9RecoLines}
               gstr9WorkingRows={result.gstr9WorkingRows}
+              gstr9Table9Rows={result.gstr9Table9Rows}
+              gstr9HsnOutward={result.gstr9HsnOutward}
               vendorRecoSummary={result.vendorRecoSummary}
               drc03Checklist={result.drc03Checklist}
               generatedSheets={result.generatedSheets}

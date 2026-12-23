@@ -5,12 +5,70 @@ export interface TaxBreakdown {
   sgst: number;
 }
 
+export interface Gstr1OutwardBreakup {
+  b2c: TaxBreakdown; // 4A
+  b2b: TaxBreakdown; // 4B
+  exports: TaxBreakdown; // 4C
+  sez: TaxBreakdown; // 4D
+  deemedExports: TaxBreakdown; // 4E
+  advances: TaxBreakdown; // 4F
+  creditNotes: TaxBreakdown; // 4I (-)
+  debitNotes: TaxBreakdown; // 4J (+)
+  amendmentsPlus: TaxBreakdown; // 4K (+)
+  amendmentsMinus: TaxBreakdown; // 4L (-)
+  exemptNil: TaxBreakdown; // 5A-5F
+}
+
+export interface HsnSummaryItem {
+  hsnCode: string;
+  description: string;
+  uqc: string;
+  totalQuantity: number;
+  taxableValue: number;
+  taxRate: number;
+  igst: number;
+  cgst: number;
+  sgst: number;
+  totalTax: number;
+}
+
+export interface Gstr3bPaymentLine {
+  payable: number;
+  paidCash: number;
+  itcIgst: number;
+  itcCgst: number;
+  itcSgst: number;
+  totalPaid: number;
+}
+
+export interface Gstr3bTaxPaymentSummary {
+  igst: Gstr3bPaymentLine;
+  cgst: Gstr3bPaymentLine;
+  sgst: Gstr3bPaymentLine;
+  cess: Gstr3bPaymentLine;
+  interestPaidCash: number;
+  lateFeePaidCash: number;
+}
+
+export interface Gstr9Table9Row {
+  description: string;
+  taxPayable: number;
+  paidCash: number;
+  itcIgst: number;
+  itcCgst: number;
+  itcSgst: number;
+  itcCess: number;
+  totalPaid: number;
+  difference: number;
+}
+
 export interface MonthlyGstRecord {
   monthKey: string; // YYYY-MM, e.g. "2025-04"
   monthLabel: string; // e.g. "April 2025"
   fyIndex: number; // 0 (April 2025) .. 11 (March 2026)
   salesGstr3b: TaxBreakdown | null;
   salesGstr1: TaxBreakdown | null;
+  gstr1Breakup?: Gstr1OutwardBreakup | null;
   salesTally: TaxBreakdown | null;
   salesCreditNoteTally?: TaxBreakdown | null;
   inwardGstr2b: TaxBreakdown | null;
@@ -20,10 +78,12 @@ export interface MonthlyGstRecord {
   itcReversed4b1?: TaxBreakdown | null; // Table 4(B)(1): Rules 38, 42, 43 & Section 17(5)
   itcReversed4b2?: TaxBreakdown | null; // Table 4(B)(2): Others
   netItc3b?: TaxBreakdown | null; // Net-Off GSTR-3B ITC = Table 4(A)(5) - Table 4(B) reversals
+  itcReclaimed4d1?: TaxBreakdown | null; // Table 4(D)(1) Reclaimed ITC -> GSTR-9 Table 6H
   purchaseTally: TaxBreakdown | null;
   creditNoteTally: TaxBreakdown | null;
   rcmDeclared3b: TaxBreakdown | null;
   rcmClaimed3b: TaxBreakdown | null;
+  taxPayment3b?: Gstr3bTaxPaymentSummary | null;
 }
 
 export type VarianceSeverity = 'match' | 'minor' | 'critical';
@@ -213,6 +273,9 @@ export interface ReconciliationResponse {
   transactionMismatches?: TransactionMismatchItem[];
   vendorRecoSummary?: VendorRecoSummaryItem[];
   gstr9WorkingRows?: Gstr9WorkingRow[];
+  gstr9Table9Rows?: Gstr9Table9Row[];
+  gstr9HsnOutward?: HsnSummaryItem[];
+  gstr9HsnInward?: HsnSummaryItem[];
   drc03Checklist?: Drc03ActionItem[];
   varianceSheetName?: string;
   transactionSheetName?: string;

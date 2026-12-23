@@ -3,11 +3,15 @@ import React, { useState } from 'react';
 import type { MonthlyGstRecord, TaxBreakdown } from '../types/gst';
 import { formatInr, sumTotal } from '../utils/formatters';
 
+type EditableField = {
+  [K in keyof MonthlyGstRecord]-?: NonNullable<MonthlyGstRecord[K]> extends TaxBreakdown ? K : never;
+}[keyof MonthlyGstRecord];
+
 interface SummaryTablesProps {
   months: MonthlyGstRecord[];
   onUpdateRecord: (
     monthKey: string,
-    field: keyof Omit<MonthlyGstRecord, 'monthKey' | 'monthLabel' | 'fyIndex'>,
+    field: EditableField,
     next: TaxBreakdown,
   ) => void;
   onExportEdited: () => void;
@@ -15,8 +19,6 @@ interface SummaryTablesProps {
 }
 
 type SectionTab = 'sales' | 'inward' | 'purchase_rcm';
-
-type EditableField = keyof Omit<MonthlyGstRecord, 'monthKey' | 'monthLabel' | 'fyIndex'>;
 
 interface BlockDefinition {
   key: EditableField;

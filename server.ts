@@ -13,6 +13,7 @@ import {
 import {
   buildDrc03Checklist,
   buildGstr9RecoLines,
+  buildGstr9Table9Rows,
   buildGstr9WorkingRows,
   buildVendorRecoSummary,
   runGstExtractionPipeline,
@@ -31,6 +32,7 @@ import type {
   Gstr9RecoLine,
   Gstr9SystemSummary,
   Gstr9WorkingRow,
+  HsnSummaryItem,
   MonthlyGstRecord,
   ParsedSourceInfo,
   ReconciliationResponse,
@@ -238,6 +240,8 @@ export async function startServer(options: StartServerOptions = {}): Promise<{
           transactionMismatches: extraction.transactionMismatches,
           vendorRecoSummary: extraction.vendorRecoSummary,
           gstr9WorkingRows: extraction.gstr9WorkingRows,
+          gstr9Table9Rows: extraction.gstr9Table9Rows,
+          gstr9HsnOutward: extraction.gstr9HsnOutward,
           drc03Checklist: extraction.drc03Checklist,
         },
       );
@@ -281,6 +285,9 @@ export async function startServer(options: StartServerOptions = {}): Promise<{
         transactionMismatches: extraction.transactionMismatches,
         vendorRecoSummary: extraction.vendorRecoSummary,
         gstr9WorkingRows: extraction.gstr9WorkingRows,
+        gstr9Table9Rows: extraction.gstr9Table9Rows,
+        gstr9HsnOutward: extraction.gstr9HsnOutward,
+        gstr9HsnInward: extraction.gstr9HsnInward,
         drc03Checklist: extraction.drc03Checklist,
         workbookBase64:
           wbResult.buffer.length <= 2 * 1024 * 1024 ? wbResult.buffer.toString('base64') : undefined,
@@ -316,12 +323,20 @@ export async function startServer(options: StartServerOptions = {}): Promise<{
       const rawRecoLines = parseOpt<Gstr9RecoLine[]>(req.body?.gstr9RecoLines);
       const variances = parseOpt<VarianceFlag[]>(req.body?.variances);
       const transactionMismatches = parseOpt<TransactionMismatchItem[]>(req.body?.transactionMismatches) ?? [];
+      const rawHsnOutward = parseOpt<HsnSummaryItem[]>(req.body?.gstr9HsnOutward) ?? [];
       const gstr9RecoLines =
         gstr9System || table8aRegister || (rawRecoLines && rawRecoLines.length > 0)
           ? buildGstr9RecoLines(months, gstr9System, table8aRegister)
           : undefined;
       const vendorRecoSummary: VendorRecoSummaryItem[] = buildVendorRecoSummary(transactionMismatches);
-      const gstr9WorkingRows: Gstr9WorkingRow[] = buildGstr9WorkingRows(months, gstr9System, table8aRegister);
+      const gstr9Table9Rows = buildGstr9Table9Rows(months, gstr9System);
+      const gstr9WorkingRows: Gstr9WorkingRow[] = buildGstr9WorkingRows(
+        months,
+        gstr9System,
+        table8aRegister,
+        rawHsnOutward,
+        gstr9Table9Rows,
+      );
       const drc03Checklist: Drc03ActionItem[] = buildDrc03Checklist(
         months,
         gstr9System,
@@ -345,6 +360,8 @@ export async function startServer(options: StartServerOptions = {}): Promise<{
           transactionMismatches,
           vendorRecoSummary,
           gstr9WorkingRows,
+          gstr9Table9Rows,
+          gstr9HsnOutward: rawHsnOutward,
           drc03Checklist,
         },
       );

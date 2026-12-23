@@ -4,7 +4,9 @@ import type {
   Drc03ActionItem,
   Gstr9RecoLine,
   Gstr9SystemSummary,
+  Gstr9Table9Row,
   Gstr9WorkingRow,
+  HsnSummaryItem,
   MonthlyGstRecord,
   Table8aRegisterSummary,
   TaxBreakdown,
@@ -19,6 +21,8 @@ interface Gstr9SummaryProps {
   table8aRegister?: Table8aRegisterSummary | null;
   gstr9RecoLines?: Gstr9RecoLine[];
   gstr9WorkingRows?: Gstr9WorkingRow[];
+  gstr9Table9Rows?: Gstr9Table9Row[];
+  gstr9HsnOutward?: HsnSummaryItem[];
   vendorRecoSummary?: VendorRecoSummaryItem[];
   drc03Checklist?: Drc03ActionItem[];
   generatedSheets?: string[];
@@ -27,6 +31,7 @@ interface Gstr9SummaryProps {
 }
 
 type Gstr9Tab = 'working' | 'reversals' | 'drc03' | 'vendors' | 'audit8a';
+type PartFilter = 'ALL' | 'Part II' | 'Part III' | 'Part IV' | 'Part V-VI';
 
 export const Gstr9Summary: React.FC<Gstr9SummaryProps> = ({
   months = [],
@@ -34,6 +39,8 @@ export const Gstr9Summary: React.FC<Gstr9SummaryProps> = ({
   table8aRegister,
   gstr9RecoLines = [],
   gstr9WorkingRows = [],
+  gstr9Table9Rows = [],
+  gstr9HsnOutward = [],
   vendorRecoSummary = [],
   drc03Checklist = [],
   generatedSheets = [],
@@ -41,6 +48,15 @@ export const Gstr9Summary: React.FC<Gstr9SummaryProps> = ({
   reversalSheetName,
 }) => {
   const [activeTab, setActiveTab] = useState<Gstr9Tab>('working');
+  const [partFilter, setPartFilter] = useState<PartFilter>('ALL');
+
+  const filteredWorkingRows = useMemo(() => {
+    if (partFilter === 'ALL') return gstr9WorkingRows;
+    if (partFilter === 'Part V-VI') {
+      return gstr9WorkingRows.filter((r) => r.part === 'Part V' || r.part === 'Part VI');
+    }
+    return gstr9WorkingRows.filter((r) => r.part === partFilter);
+  }, [gstr9WorkingRows, partFilter]);
 
   const hasReversalData = months.some(
     (m) => m.inwardGstr3bItc || m.itcReversed4b1 || m.itcReversed4b2 || m.netItc3b,
@@ -119,7 +135,7 @@ export const Gstr9Summary: React.FC<Gstr9SummaryProps> = ({
               activeTab === 'working' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600 hover:text-slate-900'
             }`}
           >
-            Tables 4–14 Working ({gstr9WorkingRows.length})
+            Tables 4–19 Auto-Fill ({gstr9WorkingRows.length})
           </button>
           <button
             type="button"
@@ -183,81 +199,234 @@ export const Gstr9Summary: React.FC<Gstr9SummaryProps> = ({
         <ItcReversalReport months={months} reversalSheetName={reversalSheetName} />
       )}
 
-      {/* TAB 3: GSTR-9 Working Sheet (Tables 4-14) */}
+      {/* TAB 3: GSTR-9 Working Sheet (Tables 4-19 Auto-Fill) */}
       {activeTab === 'working' && gstr9WorkingRows.length > 0 && (
-        <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
-          <div className="px-4 py-3 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 bg-slate-50/70">
-            <div>
-              <h3 className="text-sm font-semibold text-slate-900">
-                GSTR-9 Table-by-Table Working Sheet (Tables 4–14)
-              </h3>
-              <p className="text-xs text-slate-500 mt-0.5">
-                Auto-computed filing values across Outward (Part II), ITC/8D (Part III), Tax Paid (Part IV), and Amendments (Part V).
-              </p>
+        <div className="space-y-5">
+          <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
+            <div className="px-4 py-3 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3 bg-slate-50/70">
+              <div>
+                <h3 className="text-sm font-semibold text-slate-900">
+                  GSTR-9 Auto-Filled Return Schedule (Portal Tables 4–19)
+                </h3>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Auto-populated directly from your uploaded GSTR-1, GSTR-3B, GSTR-2B, Table 8A Register & Tally Books.
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-1">
+                {(['ALL', 'Part II', 'Part III', 'Part IV', 'Part V-VI'] as const).map((pf) => (
+                  <button
+                    key={pf}
+                    type="button"
+                    onClick={() => setPartFilter(pf)}
+                    className={`px-2.5 py-1 text-[11px] font-medium rounded border transition-colors cursor-pointer ${
+                      partFilter === pf
+                        ? 'bg-slate-900 text-white border-slate-900'
+                        : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-100'
+                    }`}
+                  >
+                    {pf === 'ALL'
+                      ? 'All (4–19)'
+                      : pf === 'Part II'
+                        ? 'Tables 4–5'
+                        : pf === 'Part III'
+                          ? 'Tables 6–8'
+                          : pf === 'Part IV'
+                            ? 'Table 9'
+                            : 'Tables 10–19'}
+                  </button>
+                ))}
+              </div>
             </div>
-            <span className="font-mono text-xs text-slate-600">Sheet: GSTR-9 Working (Tables 4-14)</span>
-          </div>
-          <div className="overflow-x-auto">
-            <table className="w-full text-left border-collapse">
-              <thead>
-                <tr className="border-b border-slate-200 text-xs font-medium text-slate-500 bg-white">
-                  <th className="py-2.5 px-3 whitespace-nowrap">Table</th>
-                  <th className="py-2.5 px-3 whitespace-nowrap">Description & Source</th>
-                  <th className="py-2.5 px-3 text-right whitespace-nowrap">Taxable Value</th>
-                  <th className="py-2.5 px-3 text-right whitespace-nowrap">IGST</th>
-                  <th className="py-2.5 px-3 text-right whitespace-nowrap">CGST</th>
-                  <th className="py-2.5 px-3 text-right whitespace-nowrap">SGST</th>
-                  <th className="py-2.5 px-3 text-right whitespace-nowrap bg-slate-50/60">Total Tax</th>
-                  <th className="py-2.5 px-3 text-right whitespace-nowrap">System 9 Tax</th>
-                  <th className="py-2.5 px-3 text-right whitespace-nowrap">Var. vs Sys</th>
-                  <th className="py-2.5 px-3 whitespace-nowrap">Filing Guidance</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100 text-xs">
-                {gstr9WorkingRows.map((row) => {
-                  const isKey = row.tableNo.includes('6J') || row.tableNo.includes('8D') || row.tableNo.includes('4N');
-                  return (
-                    <tr key={row.tableNo} className={isKey ? 'bg-slate-50/80 font-medium' : 'hover:bg-slate-50/60'}>
-                      <td className="py-2.5 px-3 font-mono font-semibold text-slate-900 whitespace-nowrap">
-                        <div>{row.tableNo}</div>
-                        <div className="text-[10px] font-normal text-slate-500">{row.part}</div>
-                      </td>
-                      <td className="py-2.5 px-3 text-slate-800 max-w-xs">
-                        <div className="font-medium text-slate-900">{row.description}</div>
-                        <div className="text-[11px] text-slate-500">{row.sourceRef}</div>
-                      </td>
-                      <td className="py-2.5 px-3 text-right font-mono tabular-nums text-slate-800 whitespace-nowrap">
-                        {formatInr(row.taxableValue)}
-                      </td>
-                      <td className="py-2.5 px-3 text-right font-mono tabular-nums text-slate-800 whitespace-nowrap">
-                        {formatInr(row.igst)}
-                      </td>
-                      <td className="py-2.5 px-3 text-right font-mono tabular-nums text-slate-800 whitespace-nowrap">
-                        {formatInr(row.cgst)}
-                      </td>
-                      <td className="py-2.5 px-3 text-right font-mono tabular-nums text-slate-800 whitespace-nowrap">
-                        {formatInr(row.sgst)}
-                      </td>
-                      <td className="py-2.5 px-3 text-right font-mono tabular-nums font-semibold text-slate-900 bg-slate-50/60 whitespace-nowrap">
-                        {formatInr(row.totalTax)}
-                      </td>
-                      <td className="py-2.5 px-3 text-right font-mono tabular-nums text-slate-700 whitespace-nowrap">
-                        {row.systemValueTax > 0 ? formatInr(row.systemValueTax) : '—'}
-                      </td>
-                      <td
-                        className={`py-2.5 px-3 text-right font-mono tabular-nums font-semibold whitespace-nowrap ${
-                          Math.abs(row.varianceTax) > 10 ? 'text-rose-700' : 'text-emerald-700'
-                        }`}
+            <div className="overflow-x-auto">
+              <table className="w-full text-left border-collapse">
+                <thead>
+                  <tr className="border-b border-slate-200 text-xs font-medium text-slate-500 bg-white">
+                    <th className="py-2.5 px-3 whitespace-nowrap">Table</th>
+                    <th className="py-2.5 px-3 whitespace-nowrap">Description & Auto-Fill Source</th>
+                    <th className="py-2.5 px-3 text-right whitespace-nowrap">Taxable Value</th>
+                    <th className="py-2.5 px-3 text-right whitespace-nowrap">IGST</th>
+                    <th className="py-2.5 px-3 text-right whitespace-nowrap">CGST</th>
+                    <th className="py-2.5 px-3 text-right whitespace-nowrap">SGST</th>
+                    <th className="py-2.5 px-3 text-right whitespace-nowrap bg-slate-50/60">Total Tax</th>
+                    <th className="py-2.5 px-3 text-right whitespace-nowrap">System 9 Tax</th>
+                    <th className="py-2.5 px-3 text-right whitespace-nowrap">Var. vs Sys</th>
+                    <th className="py-2.5 px-3 whitespace-nowrap">Filing Guidance</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 text-xs">
+                  {filteredWorkingRows.map((row) => {
+                    const isNetOrTotal =
+                      row.tableNo === '4N' ||
+                      row.tableNo === '5N' ||
+                      row.tableNo === '6O' ||
+                      row.tableNo === '7J' ||
+                      row.tableNo.startsWith('Turnover');
+                    const isSub =
+                      row.tableNo === '4H' ||
+                      row.tableNo === '4M' ||
+                      row.tableNo === '6J' ||
+                      row.tableNo === '7H1' ||
+                      row.tableNo === '7I' ||
+                      row.tableNo === '8D' ||
+                      row.tableNo === '8K';
+                    return (
+                      <tr
+                        key={row.tableNo}
+                        className={
+                          isNetOrTotal
+                            ? 'bg-emerald-50/60 font-semibold'
+                            : isSub
+                              ? 'bg-slate-50/90 font-medium'
+                              : 'hover:bg-slate-50/60'
+                        }
                       >
-                        {row.systemValueTax > 0 ? formatInr(row.varianceTax) : '—'}
-                      </td>
-                      <td className="py-2.5 px-3 text-slate-600 max-w-xs">{row.filingGuidance}</td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
+                        <td className="py-2.5 px-3 font-mono font-semibold text-slate-900 whitespace-nowrap">
+                          <div>{row.tableNo}</div>
+                          <div className="text-[10px] font-normal text-slate-500">{row.part}</div>
+                        </td>
+                        <td className="py-2.5 px-3 text-slate-800 max-w-xs">
+                          <div className="font-medium text-slate-900">{row.description}</div>
+                          <div className="text-[11px] text-slate-500">{row.sourceRef}</div>
+                        </td>
+                        <td className="py-2.5 px-3 text-right font-mono tabular-nums text-slate-800 whitespace-nowrap">
+                          {formatInr(row.taxableValue)}
+                        </td>
+                        <td className="py-2.5 px-3 text-right font-mono tabular-nums text-slate-800 whitespace-nowrap">
+                          {formatInr(row.igst)}
+                        </td>
+                        <td className="py-2.5 px-3 text-right font-mono tabular-nums text-slate-800 whitespace-nowrap">
+                          {formatInr(row.cgst)}
+                        </td>
+                        <td className="py-2.5 px-3 text-right font-mono tabular-nums text-slate-800 whitespace-nowrap">
+                          {formatInr(row.sgst)}
+                        </td>
+                        <td className="py-2.5 px-3 text-right font-mono tabular-nums font-semibold text-slate-900 bg-slate-50/60 whitespace-nowrap">
+                          {formatInr(row.totalTax)}
+                        </td>
+                        <td className="py-2.5 px-3 text-right font-mono tabular-nums text-slate-700 whitespace-nowrap">
+                          {row.systemValueTax > 0 ? formatInr(row.systemValueTax) : '—'}
+                        </td>
+                        <td
+                          className={`py-2.5 px-3 text-right font-mono tabular-nums font-semibold whitespace-nowrap ${
+                            Math.abs(row.varianceTax) > 10 ? 'text-rose-700' : 'text-emerald-700'
+                          }`}
+                        >
+                          {row.systemValueTax > 0 ? formatInr(row.varianceTax) : '—'}
+                        </td>
+                        <td className="py-2.5 px-3 text-slate-600 max-w-xs">{row.filingGuidance}</td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
           </div>
+
+          {/* Portal Table 9 Tax Paid Matrix */}
+          {(partFilter === 'ALL' || partFilter === 'Part IV') && gstr9Table9Rows.length > 0 && (
+            <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
+              <div className="px-4 py-3 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 bg-slate-50/70">
+                <div>
+                  <h3 className="text-sm font-semibold text-slate-900">
+                    Table 9 — Details of Tax Paid as Declared in Returns (Cash + ITC Matrix)
+                  </h3>
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    Auto-filled from GSTR-3B Table 6.1 (Payment of Tax) & Table 5.1 (Interest / Late Fees) and GSTR-9 System Table 9.
+                  </p>
+                </div>
+              </div>
+              <div className="overflow-x-auto">
+                <table className="w-full text-left border-collapse">
+                  <thead>
+                    <tr className="border-b border-slate-200 text-xs font-medium text-slate-500 bg-white">
+                      <th className="py-2.5 px-3 whitespace-nowrap">Description</th>
+                      <th className="py-2.5 px-3 text-right whitespace-nowrap">Tax Payable</th>
+                      <th className="py-2.5 px-3 text-right whitespace-nowrap">Paid Cash</th>
+                      <th className="py-2.5 px-3 text-right whitespace-nowrap">ITC: IGST</th>
+                      <th className="py-2.5 px-3 text-right whitespace-nowrap">ITC: CGST</th>
+                      <th className="py-2.5 px-3 text-right whitespace-nowrap">ITC: SGST</th>
+                      <th className="py-2.5 px-3 text-right whitespace-nowrap bg-slate-50/60">Total Paid</th>
+                      <th className="py-2.5 px-3 text-right whitespace-nowrap">Difference</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 text-xs">
+                    {gstr9Table9Rows.map((r9) => (
+                      <tr key={r9.description} className="hover:bg-slate-50/70">
+                        <td className="py-2 px-3 font-medium text-slate-900 whitespace-nowrap">{r9.description}</td>
+                        <td className="py-2 px-3 text-right font-mono tabular-nums">{formatInr(r9.taxPayable)}</td>
+                        <td className="py-2 px-3 text-right font-mono tabular-nums">{formatInr(r9.paidCash)}</td>
+                        <td className="py-2 px-3 text-right font-mono tabular-nums">{formatInr(r9.itcIgst)}</td>
+                        <td className="py-2 px-3 text-right font-mono tabular-nums">{formatInr(r9.itcCgst)}</td>
+                        <td className="py-2 px-3 text-right font-mono tabular-nums">{formatInr(r9.itcSgst)}</td>
+                        <td className="py-2 px-3 text-right font-mono tabular-nums font-semibold bg-slate-50/60">
+                          {formatInr(r9.totalPaid)}
+                        </td>
+                        <td
+                          className={`py-2 px-3 text-right font-mono tabular-nums font-semibold ${
+                            Math.abs(r9.difference) > 1 ? 'text-rose-700' : 'text-emerald-700'
+                          }`}
+                        >
+                          {formatInr(r9.difference)}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+
+          {/* Portal Table 17 Outward HSN Summary */}
+          {(partFilter === 'ALL' || partFilter === 'Part V-VI') && gstr9HsnOutward.length > 0 && (
+            <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
+              <div className="px-4 py-3 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 bg-slate-50/70">
+                <div>
+                  <h3 className="text-sm font-semibold text-slate-900">
+                    Table 17 — HSN-Wise Summary of Outward Supplies ({gstr9HsnOutward.length} HSN line{gstr9HsnOutward.length === 1 ? '' : 's'})
+                  </h3>
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    Auto-aggregated by HSN Code, Rate & UQC from your uploaded GSTR-1 workbooks.
+                  </p>
+                </div>
+              </div>
+              <div className="overflow-x-auto">
+                <table className="w-full text-left border-collapse">
+                  <thead>
+                    <tr className="border-b border-slate-200 text-xs font-medium text-slate-500 bg-white">
+                      <th className="py-2.5 px-3 whitespace-nowrap">HSN Code</th>
+                      <th className="py-2.5 px-3 whitespace-nowrap">Description</th>
+                      <th className="py-2.5 px-3 whitespace-nowrap">UQC</th>
+                      <th className="py-2.5 px-3 text-right whitespace-nowrap">Total Qty</th>
+                      <th className="py-2.5 px-3 text-right whitespace-nowrap">Taxable Value</th>
+                      <th className="py-2.5 px-3 text-right whitespace-nowrap">Rate %</th>
+                      <th className="py-2.5 px-3 text-right whitespace-nowrap">IGST</th>
+                      <th className="py-2.5 px-3 text-right whitespace-nowrap">CGST</th>
+                      <th className="py-2.5 px-3 text-right whitespace-nowrap">SGST</th>
+                      <th className="py-2.5 px-3 text-right whitespace-nowrap bg-slate-50/60">Total Tax</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 text-xs">
+                    {gstr9HsnOutward.map((h, idx) => (
+                      <tr key={`${h.hsnCode}-${h.taxRate}-${idx}`} className="hover:bg-slate-50/70">
+                        <td className="py-2 px-3 font-mono font-semibold text-slate-900 whitespace-nowrap">{h.hsnCode}</td>
+                        <td className="py-2 px-3 text-slate-700 max-w-xs truncate">{h.description || '—'}</td>
+                        <td className="py-2 px-3 font-mono text-slate-600 whitespace-nowrap">{h.uqc}</td>
+                        <td className="py-2 px-3 text-right font-mono tabular-nums">{formatInr(h.totalQuantity)}</td>
+                        <td className="py-2 px-3 text-right font-mono tabular-nums">{formatInr(h.taxableValue)}</td>
+                        <td className="py-2 px-3 text-right font-mono tabular-nums">{h.taxRate}%</td>
+                        <td className="py-2 px-3 text-right font-mono tabular-nums">{formatInr(h.igst)}</td>
+                        <td className="py-2 px-3 text-right font-mono tabular-nums">{formatInr(h.cgst)}</td>
+                        <td className="py-2 px-3 text-right font-mono tabular-nums">{formatInr(h.sgst)}</td>
+                        <td className="py-2 px-3 text-right font-mono tabular-nums font-semibold bg-slate-50/60">
+                          {formatInr(h.totalTax)}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
         </div>
       )}
 

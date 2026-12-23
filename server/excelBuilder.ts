@@ -4,7 +4,9 @@ import type {
   Drc03ActionItem,
   Gstr9RecoLine,
   Gstr9SystemSummary,
+  Gstr9Table9Row,
   Gstr9WorkingRow,
+  HsnSummaryItem,
   MonthlyGstRecord,
   Table8aRegisterSummary,
   TaxBreakdown,
@@ -328,13 +330,15 @@ export interface Gstr9WorkbookPayload {
   transactionMismatches?: TransactionMismatchItem[];
   vendorRecoSummary?: VendorRecoSummaryItem[];
   gstr9WorkingRows?: Gstr9WorkingRow[];
+  gstr9Table9Rows?: Gstr9Table9Row[];
+  gstr9HsnOutward?: HsnSummaryItem[];
   drc03Checklist?: Drc03ActionItem[];
 }
 
 const GSTR9_SHEET_NAME = 'GSTR-9 Filing & 8A Reco';
 const VARIANCE_SHEET_NAME = 'Variance & Grand Totals';
 const TRANSACTION_SHEET_NAME = 'Transaction Mismatch Report';
-const WORKING_SHEET_NAME = 'GSTR-9 Working (Tables 4-14)';
+const WORKING_SHEET_NAME = 'GSTR-9 Working (Tables 4-19)';
 const OUTWARD_SHEET_NAME = 'Outward Sales Reco';
 const ITC_RCM_SHEET_NAME = 'ITC & RCM Reco';
 const REVERSAL_SHEET_NAME = 'ITC Reversal & Net 3B ITC';
@@ -1160,13 +1164,18 @@ function writeTransactionMismatchSheet(
   return TRANSACTION_SHEET_NAME;
 }
 
-function writeGstr9WorkingSheet(wb: ExcelJS.Workbook, rows: Gstr9WorkingRow[]): string {
+function writeGstr9WorkingSheet(
+  wb: ExcelJS.Workbook,
+  rows: Gstr9WorkingRow[],
+  table9Rows: Gstr9Table9Row[] = [],
+  hsnOutward: HsnSummaryItem[] = [],
+): string {
   const existing = wb.getWorksheet(WORKING_SHEET_NAME);
   if (existing) wb.removeWorksheet(existing.id);
 
   const s = wb.addWorksheet(WORKING_SHEET_NAME);
   s.mergeCells('B2:M2');
-  s.getCell('B2').value = 'GSTR-9 ANNUAL RETURN WORKING SHEET (TABLES 4–14) — FY 2025-26';
+  s.getCell('B2').value = 'GSTR-9 ANNUAL RETURN AUTO-FILL WORKING SHEET (PORTAL TABLES 4–19) — FY 2025-26';
   styleHeaderCell(s.getCell('B2'), 'FF0F172A');
   s.getRow(2).height = 28;
 
@@ -1174,7 +1183,7 @@ function writeGstr9WorkingSheet(wb: ExcelJS.Workbook, rows: Gstr9WorkingRow[]): 
     'GSTR-9 Table',
     'Part',
     'Description',
-    'Primary Source',
+    'Auto-Fill Source',
     'Taxable Value',
     'IGST',
     'CGST',
@@ -1182,7 +1191,7 @@ function writeGstr9WorkingSheet(wb: ExcelJS.Workbook, rows: Gstr9WorkingRow[]): 
     'Total Tax',
     'System GSTR-9 Tax',
     'Variance vs System',
-    'Filing Guidance',
+    'Portal Filing Guidance',
   ];
   const cols = ['B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'K', 'L', 'M'];
   cols.forEach((col, i) => {
@@ -1192,24 +1201,39 @@ function writeGstr9WorkingSheet(wb: ExcelJS.Workbook, rows: Gstr9WorkingRow[]): 
 
   rows.forEach((item, idx) => {
     const r = 5 + idx;
-    const isHighlight = item.tableNo.includes('6J') || item.tableNo.includes('8D') || item.tableNo.includes('4N');
-    const bg = isHighlight ? 'FFF1F5F9' : undefined;
+    const isNetOrTotal =
+      item.tableNo === '4N' ||
+      item.tableNo === '5N' ||
+      item.tableNo === '6O' ||
+      item.tableNo === '7J' ||
+      item.tableNo.startsWith('Turnover');
+    const isSub =
+      item.tableNo === '4H' ||
+      item.tableNo === '4M' ||
+      item.tableNo === '6A2' ||
+      item.tableNo === '6I' ||
+      item.tableNo === '6J' ||
+      item.tableNo === '7H1' ||
+      item.tableNo === '7I' ||
+      item.tableNo === '8D' ||
+      item.tableNo === '8K';
+    const bg = isNetOrTotal ? 'FFECFDF5' : isSub ? 'FFF1F5F9' : undefined;
     s.getCell(`B${r}`).value = item.tableNo;
     styleDataCell(s.getCell(`B${r}`), false, true, bg);
     s.getCell(`C${r}`).value = item.part;
     styleDataCell(s.getCell(`C${r}`), false, false, bg);
     s.getCell(`D${r}`).value = item.description;
-    styleDataCell(s.getCell(`D${r}`), false, isHighlight, bg);
+    styleDataCell(s.getCell(`D${r}`), false, isNetOrTotal || isSub, bg);
     s.getCell(`E${r}`).value = item.sourceRef;
     styleDataCell(s.getCell(`E${r}`), false, false, bg);
     s.getCell(`F${r}`).value = item.taxableValue;
-    styleDataCell(s.getCell(`F${r}`), true, false, bg);
+    styleDataCell(s.getCell(`F${r}`), true, isNetOrTotal, bg);
     s.getCell(`G${r}`).value = item.igst;
-    styleDataCell(s.getCell(`G${r}`), true, false, bg);
+    styleDataCell(s.getCell(`G${r}`), true, isNetOrTotal, bg);
     s.getCell(`H${r}`).value = item.cgst;
-    styleDataCell(s.getCell(`H${r}`), true, false, bg);
+    styleDataCell(s.getCell(`H${r}`), true, isNetOrTotal, bg);
     s.getCell(`I${r}`).value = item.sgst;
-    styleDataCell(s.getCell(`I${r}`), true, false, bg);
+    styleDataCell(s.getCell(`I${r}`), true, isNetOrTotal, bg);
     setFormulaWithResult(s.getCell(`J${r}`), `SUM(G${r}:I${r})`, item.totalTax);
     styleDataCell(s.getCell(`J${r}`), true, true, bg);
     s.getCell(`K${r}`).value = item.systemValueTax;
@@ -1220,20 +1244,144 @@ function writeGstr9WorkingSheet(wb: ExcelJS.Workbook, rows: Gstr9WorkingRow[]): 
     styleDataCell(s.getCell(`M${r}`), false, false, bg);
   });
 
+  // Section 2: Portal Table 9 (Details of Tax Paid Matrix)
+  let nextRow = 5 + rows.length + 2;
+  if (table9Rows.length > 0) {
+    s.mergeCells(`B${nextRow}:J${nextRow}`);
+    s.getCell(`B${nextRow}`).value =
+      'TABLE 9 — DETAILS OF TAX PAID AS DECLARED IN RETURNS FILED DURING THE FINANCIAL YEAR';
+    styleHeaderCell(s.getCell(`B${nextRow}`), 'FF1E293B');
+    nextRow++;
+
+    const hdr9 = [
+      'Description',
+      'Tax Payable',
+      'Paid Through Cash',
+      'Paid ITC: IGST',
+      'Paid ITC: CGST',
+      'Paid ITC: SGST',
+      'Paid ITC: Cess',
+      'Total Tax Paid (Cash + ITC)',
+      'Difference (Payable - Paid)',
+    ];
+    ['B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J'].forEach((col, i) => {
+      s.getCell(`${col}${nextRow}`).value = hdr9[i];
+      styleHeaderCell(s.getCell(`${col}${nextRow}`), 'FF334155');
+    });
+    nextRow++;
+
+    for (const r9 of table9Rows) {
+      s.getCell(`B${nextRow}`).value = r9.description;
+      styleDataCell(s.getCell(`B${nextRow}`), false, true);
+      s.getCell(`C${nextRow}`).value = r9.taxPayable;
+      styleDataCell(s.getCell(`C${nextRow}`), true);
+      s.getCell(`D${nextRow}`).value = r9.paidCash;
+      styleDataCell(s.getCell(`D${nextRow}`), true);
+      s.getCell(`E${nextRow}`).value = r9.itcIgst;
+      styleDataCell(s.getCell(`E${nextRow}`), true);
+      s.getCell(`F${nextRow}`).value = r9.itcCgst;
+      styleDataCell(s.getCell(`F${nextRow}`), true);
+      s.getCell(`G${nextRow}`).value = r9.itcSgst;
+      styleDataCell(s.getCell(`G${nextRow}`), true);
+      s.getCell(`H${nextRow}`).value = r9.itcCess;
+      styleDataCell(s.getCell(`H${nextRow}`), true);
+      setFormulaWithResult(s.getCell(`I${nextRow}`), `SUM(D${nextRow}:H${nextRow})`, r9.totalPaid);
+      styleDataCell(s.getCell(`I${nextRow}`), true, true, 'FFF1F5F9');
+      setFormulaWithResult(s.getCell(`J${nextRow}`), `C${nextRow}-I${nextRow}`, r9.difference);
+      styleDataCell(s.getCell(`J${nextRow}`), true, r9.difference !== 0, Math.abs(r9.difference) > 1 ? 'FFFFF1F2' : undefined);
+      nextRow++;
+    }
+    nextRow += 2;
+  }
+
+  // Section 3: Portal Table 17 (HSN-wise Summary of Outward Supplies)
+  if (hsnOutward.length > 0) {
+    s.mergeCells(`B${nextRow}:K${nextRow}`);
+    s.getCell(`B${nextRow}`).value = 'TABLE 17 — HSN WISE SUMMARY OF OUTWARD SUPPLIES (AUTO-FILLED FROM GSTR-1)';
+    styleHeaderCell(s.getCell(`B${nextRow}`), 'FF1E293B');
+    nextRow++;
+
+    const hdr17 = [
+      'HSN Code',
+      'Description',
+      'UQC',
+      'Total Quantity',
+      'Taxable Value',
+      'Rate (%)',
+      'Integrated Tax',
+      'Central Tax',
+      'State/UT Tax',
+      'Total Tax',
+    ];
+    ['B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'K'].forEach((col, i) => {
+      s.getCell(`${col}${nextRow}`).value = hdr17[i];
+      styleHeaderCell(s.getCell(`${col}${nextRow}`), 'FF334155');
+    });
+    nextRow++;
+
+    const firstHsn = nextRow;
+    let sumTv = 0, sumI = 0, sumC = 0, sumS = 0, sumTot = 0;
+    for (const h of hsnOutward) {
+      s.getCell(`B${nextRow}`).value = h.hsnCode;
+      styleDataCell(s.getCell(`B${nextRow}`), false, true);
+      s.getCell(`C${nextRow}`).value = h.description;
+      styleDataCell(s.getCell(`C${nextRow}`), false);
+      s.getCell(`D${nextRow}`).value = h.uqc;
+      styleDataCell(s.getCell(`D${nextRow}`), false);
+      s.getCell(`E${nextRow}`).value = h.totalQuantity;
+      styleDataCell(s.getCell(`E${nextRow}`), true);
+      s.getCell(`F${nextRow}`).value = h.taxableValue;
+      styleDataCell(s.getCell(`F${nextRow}`), true);
+      s.getCell(`G${nextRow}`).value = h.taxRate;
+      styleDataCell(s.getCell(`G${nextRow}`), true);
+      s.getCell(`H${nextRow}`).value = h.igst;
+      styleDataCell(s.getCell(`H${nextRow}`), true);
+      s.getCell(`I${nextRow}`).value = h.cgst;
+      styleDataCell(s.getCell(`I${nextRow}`), true);
+      s.getCell(`J${nextRow}`).value = h.sgst;
+      styleDataCell(s.getCell(`J${nextRow}`), true);
+      setFormulaWithResult(s.getCell(`K${nextRow}`), `SUM(H${nextRow}:J${nextRow})`, h.totalTax);
+      styleDataCell(s.getCell(`K${nextRow}`), true, true, 'FFF1F5F9');
+      sumTv = round2(sumTv + h.taxableValue);
+      sumI = round2(sumI + h.igst);
+      sumC = round2(sumC + h.cgst);
+      sumS = round2(sumS + h.sgst);
+      sumTot = round2(sumTot + h.totalTax);
+      nextRow++;
+    }
+    const lastHsn = nextRow - 1;
+    s.getCell(`B${nextRow}`).value = 'TOTAL (TABLE 17)';
+    styleDataCell(s.getCell(`B${nextRow}`), false, true, 'FFE2E8F0');
+    ['C', 'D', 'E', 'G'].forEach((c) => {
+      s.getCell(`${c}${nextRow}`).value = '';
+      styleDataCell(s.getCell(`${c}${nextRow}`), false, true, 'FFE2E8F0');
+    });
+    setFormulaWithResult(s.getCell(`F${nextRow}`), `SUM(F${firstHsn}:F${lastHsn})`, sumTv);
+    styleDataCell(s.getCell(`F${nextRow}`), true, true, 'FFE2E8F0');
+    setFormulaWithResult(s.getCell(`H${nextRow}`), `SUM(H${firstHsn}:H${lastHsn})`, sumI);
+    styleDataCell(s.getCell(`H${nextRow}`), true, true, 'FFE2E8F0');
+    setFormulaWithResult(s.getCell(`I${nextRow}`), `SUM(I${firstHsn}:I${lastHsn})`, sumC);
+    styleDataCell(s.getCell(`I${nextRow}`), true, true, 'FFE2E8F0');
+    setFormulaWithResult(s.getCell(`J${nextRow}`), `SUM(J${firstHsn}:J${lastHsn})`, sumS);
+    styleDataCell(s.getCell(`J${nextRow}`), true, true, 'FFE2E8F0');
+    setFormulaWithResult(s.getCell(`K${nextRow}`), `SUM(K${firstHsn}:K${lastHsn})`, sumTot);
+    styleDataCell(s.getCell(`K${nextRow}`), true, true, 'FFE2E8F0');
+  }
+
   const widths: Record<string, number> = {
     A: 4,
-    B: 15,
-    C: 10,
-    D: 44,
-    E: 26,
-    F: 15,
-    G: 14,
-    H: 14,
-    I: 14,
-    J: 15,
+    B: 20,
+    C: 16,
+    D: 46,
+    E: 28,
+    F: 16,
+    G: 15,
+    H: 15,
+    I: 15,
+    J: 18,
     K: 17,
     L: 17,
-    M: 52,
+    M: 54,
   };
   Object.entries(widths).forEach(([col, w]) => {
     s.getColumn(col).width = w;
@@ -2145,6 +2293,15 @@ export async function populateComparisonWorkbook(
 
   const reversalSheetName = writeItcReversalSheet(wb, months);
 
+  if (gstr9Payload?.gstr9WorkingRows && gstr9Payload.gstr9WorkingRows.length > 0) {
+    writeGstr9WorkingSheet(
+      wb,
+      gstr9Payload.gstr9WorkingRows,
+      gstr9Payload.gstr9Table9Rows ?? [],
+      gstr9Payload.gstr9HsnOutward ?? [],
+    );
+  }
+
   let gstr9SheetName: string | undefined;
   if (
     gstr9Payload &&
@@ -2153,10 +2310,6 @@ export async function populateComparisonWorkbook(
       (gstr9Payload.gstr9RecoLines && gstr9Payload.gstr9RecoLines.length > 0))
   ) {
     gstr9SheetName = writeGstr9Sheet(wb, sheet.name, gstr9Payload);
-  }
-
-  if (gstr9Payload?.gstr9WorkingRows && gstr9Payload.gstr9WorkingRows.length > 0) {
-    writeGstr9WorkingSheet(wb, gstr9Payload.gstr9WorkingRows);
   }
   writeOutwardSalesRecoSheet(wb, months);
   writeItcRcmRecoSheet(wb, months, gstr9Payload?.table8aRegister);
