@@ -15,6 +15,8 @@ import type {
   ParsedSourceInfo,
   Table8aRegisterSummary,
   TaxBreakdown,
+  TaxLiabilityComparisonMonth,
+  TaxLiabilityComparisonSummary,
   TransactionMismatchItem,
   VarianceFlag,
   VarianceSeverity,
@@ -4533,6 +4535,7 @@ export interface ExtractionInputs {
   tallyDebitNoteFiles?: UploadedInputFile[];
   table8aFiles?: UploadedInputFile[];
   gstr9SystemFiles?: UploadedInputFile[];
+  taxLiabilityFiles?: UploadedInputFile[];
 }
 
 function emptyGstr9System(): Gstr9SystemSummary {
@@ -5193,6 +5196,273 @@ export async function extractGstr9SystemFile(
     table9TaxPayable: { taxableValue: 0, igst: round2(parsed.table9TaxPayable?.igst), cgst: round2(parsed.table9TaxPayable?.cgst), sgst: round2(parsed.table9TaxPayable?.sgst) },
     table9TaxPaidCash: { taxableValue: 0, igst: round2(parsed.table9TaxPaidCash?.igst), cgst: round2(parsed.table9TaxPaidCash?.cgst), sgst: round2(parsed.table9TaxPaidCash?.sgst) },
     table9TaxPaidItc: { taxableValue: 0, igst: round2(parsed.table9TaxPaidItc?.igst), cgst: round2(parsed.table9TaxPaidItc?.cgst), sgst: round2(parsed.table9TaxPaidItc?.sgst) },
+  };
+}
+
+function createEmptyTaxCompMonth(monthKey: string): TaxLiabilityComparisonMonth {
+  const meta = getMonthMeta(monthKey);
+  return {
+    monthKey,
+    monthLabel: meta.monthLabel,
+    fyIndex: meta.fyIndex,
+    summaryLiability1: emptyBreakdown(),
+    summaryPaid3b: emptyBreakdown(),
+    drc03Paid: emptyBreakdown(),
+    outward3b: emptyBreakdown(),
+    outward1: emptyBreakdown(),
+    rcm3b: emptyBreakdown(),
+    rcm2b: emptyBreakdown(),
+    exportSez3b: emptyBreakdown(),
+    exportSez1: emptyBreakdown(),
+    itc3bExclReversal: emptyBreakdown(),
+    itc2bNonRcm: emptyBreakdown(),
+    itc3bConsideringReversal: emptyBreakdown(),
+    itcReversed4bDerived: emptyBreakdown(),
+    importGoods3b: emptyBreakdown(),
+    importGoods2b: emptyBreakdown(),
+    rcmItcClaimed3b: emptyBreakdown(),
+  };
+}
+
+export async function extractTaxLiabilityComparisonFile(
+  buffer: Buffer,
+  fileName: string,
+  mimeType?: string,
+): Promise<TaxLiabilityComparisonSummary> {
+  const format = detectFileFormat(fileName, mimeType);
+  if (format !== 'spreadsheet') {
+    throw new Error(
+      `Tax Liability & ITC Comparison ("${fileName}") must be an Excel (.xlsx / .xls) or CSV (.csv) file downloaded from the GST Portal.`,
+    );
+  }
+
+  const isCsv = fileName.toLowerCase().endsWith('.csv');
+  const wb = XLSX.read(buffer, isCsv ? { type: 'buffer', raw: true } : { type: 'buffer', cellDates: false });
+
+  let gstin = '';
+  let legalName = '';
+  let tradeName = '';
+  let financialYear = '2025-26';
+  let fyRange: FinancialYearRange = DEFAULT_FY_2025_26;
+
+  type TaxCompSection =
+    | 'summary_liability'
+    | 'summary_net'
+    | 'sec1_outward'
+    | 'sec2_rcm'
+    | 'sec3_export'
+    | 'sec4_itc'
+    | 'sec5_import'
+    | 'sec6_rcm_itc'
+    | null;
+
+  const byMonth = new Map<string, TaxLiabilityComparisonMonth>();
+  const getOrInitMonth = (mk: string): TaxLiabilityComparisonMonth => {
+    let m = byMonth.get(mk);
+    if (!m) {
+      m = createEmptyTaxCompMonth(mk);
+      byMonth.set(mk, m);
+    }
+    return m;
+  };
+
+  for (const sheetName of wb.SheetNames) {
+    const rows = XLSX.utils.sheet_to_json<unknown[]>(wb.Sheets[sheetName], {
+      header: 1,
+      raw: true,
+      defval: '',
+    });
+    if (rows.length === 0) continue;
+
+    // Infer section from sheet name if multi-tab workbook
+    const sLow = sheetName.toLowerCase();
+    let currentSection: TaxCompSection = sLow.includes('1.') || sLow.includes('other than export')
+      ? 'sec1_outward'
+      : sLow.includes('2.') || sLow.includes('reverse charge')
+        ? sLow.includes('claimed')
+          ? 'sec6_rcm_itc'
+          : 'sec2_rcm'
+        : sLow.includes('3.') || sLow.includes('export')
+          ? 'sec3_export'
+          : sLow.includes('4.') || sLow.includes('other than import')
+            ? 'sec4_itc'
+            : sLow.includes('5.') || sLow.includes('import of goods')
+              ? 'sec5_import'
+              : sLow.includes('6.')
+                ? 'sec6_rcm_itc'
+                : sLow.includes('summary')
+                  ? 'summary_liability'
+                  : null;
+
+    let sec4ConsideringCol = 21;
+
+    for (let r = 0; r < rows.length; r++) {
+      const row = rows[r] || [];
+      const rowText = row.map((v) => String(v ?? '').trim()).filter(Boolean).join(' ');
+      if (!rowText) continue;
+      const lowerRow = rowText.toLowerCase();
+
+      // Metadata capture
+      const gstMatch = rowText.match(/gstin\s*[:\-\s]\s*([0-9A-Z]{15})/i);
+      if (gstMatch && !gstin) gstin = gstMatch[1].toUpperCase();
+      const legMatch = rowText.match(/legal name\s*[:\-]\s*([^,]+?)(?=\s+report generated|\s+trade name|$)/i);
+      if (legMatch && !legalName) legalName = legMatch[1].trim();
+      const trdMatch = rowText.match(/trade name\s*[:\-]\s*([^,]+?)(?=\s+financial year|$)/i);
+      if (trdMatch && !tradeName) tradeName = trdMatch[1].trim();
+      const fyParsed = parseFinancialYear(rowText);
+      if (fyParsed) {
+        fyRange = fyParsed;
+        financialYear = `${fyParsed.startYear}-${String(fyParsed.endYear).slice(-2)}`;
+      }
+
+      // Section headers
+      if (lowerRow.includes('tax liability summary')) {
+        currentSection = 'summary_liability';
+        continue;
+      }
+      if (lowerRow.includes('tax liability and itc summary')) {
+        currentSection = 'summary_net';
+        continue;
+      }
+      if (/^1\.\s*tax liability other than/i.test(lowerRow)) {
+        currentSection = 'sec1_outward';
+        continue;
+      }
+      if (/^2\.\s*tax liability due to reverse charge/i.test(lowerRow)) {
+        currentSection = 'sec2_rcm';
+        continue;
+      }
+      if (/^3\.\s*tax liability due to export/i.test(lowerRow)) {
+        currentSection = 'sec3_export';
+        continue;
+      }
+      if (/^4\.\s*input tax credit claimed and due/i.test(lowerRow)) {
+        currentSection = 'sec4_itc';
+        sec4ConsideringCol = 21;
+        continue;
+      }
+      if (/^5\.\s*input tax credit claimed and due/i.test(lowerRow)) {
+        currentSection = 'sec5_import';
+        continue;
+      }
+      if (/^6\.\s*reverse charge liability declared/i.test(lowerRow)) {
+        currentSection = 'sec6_rcm_itc';
+        continue;
+      }
+
+      // Locate "ITC claimed in GSTR-3B considering ITC Reversal" column dynamically inside Section 4 header
+      if (currentSection === 'sec4_itc' && lowerRow.includes('considering itc reversal')) {
+        row.forEach((cell, idx) => {
+          const c = normalizeHeaderCell(cell);
+          if (c.includes('itc claimed in gstr-3b considering itc reversal')) {
+            sec4ConsideringCol = idx;
+          }
+        });
+        continue;
+      }
+
+      if (!currentSection || currentSection === 'summary_net') continue;
+
+      const firstCell = String(row[0] ?? '').trim();
+      const firstLow = firstCell.toLowerCase();
+      if (!firstCell || firstLow === 'tax period' || firstLow === 'total' || firstLow.startsWith('goods and services tax')) {
+        continue;
+      }
+
+      const mkRaw = normalizeMonthKey(firstCell, fyRange);
+      if (!mkRaw) continue;
+      const mk = adjustIndianFyMonthKey(mkRaw, { financialYear, fileName });
+      const entry = getOrInitMonth(mk);
+
+      const read4 = (startIdx: number): TaxBreakdown => ({
+        taxableValue: 0,
+        igst: round2(parseNumeric(row[startIdx])),
+        cgst: round2(parseNumeric(row[startIdx + 1])),
+        sgst: round2(parseNumeric(row[startIdx + 2])),
+      });
+
+      if (currentSection === 'summary_liability') {
+        entry.summaryLiability1 = read4(1);
+        entry.summaryPaid3b = read4(6);
+        if (row.length >= 19) {
+          entry.drc03Paid = read4(16);
+        }
+      } else if (currentSection === 'sec1_outward') {
+        entry.outward3b = read4(1);
+        entry.outward1 = read4(5);
+      } else if (currentSection === 'sec2_rcm') {
+        entry.rcm3b = read4(1);
+        entry.rcm2b = read4(5);
+      } else if (currentSection === 'sec3_export') {
+        entry.exportSez3b = { taxableValue: 0, igst: round2(parseNumeric(row[1])), cgst: 0, sgst: 0 };
+        entry.exportSez1 = { taxableValue: 0, igst: round2(parseNumeric(row[3])), cgst: 0, sgst: 0 };
+      } else if (currentSection === 'sec4_itc') {
+        entry.itc3bExclReversal = read4(1);
+        entry.itc2bNonRcm = read4(5);
+        if (row.length > sec4ConsideringCol + 2) {
+          entry.itc3bConsideringReversal = read4(sec4ConsideringCol);
+          const diff = subtractBreakdowns(entry.itc3bExclReversal, entry.itc3bConsideringReversal);
+          entry.itcReversed4bDerived = {
+            taxableValue: 0,
+            igst: Math.max(0, diff.igst),
+            cgst: Math.max(0, diff.cgst),
+            sgst: Math.max(0, diff.sgst),
+          };
+        } else {
+          entry.itc3bConsideringReversal = entry.itc3bExclReversal;
+        }
+      } else if (currentSection === 'sec5_import') {
+        entry.importGoods3b = { taxableValue: 0, igst: round2(parseNumeric(row[1])), cgst: 0, sgst: 0 };
+        entry.importGoods2b = { taxableValue: 0, igst: round2(parseNumeric(row[3])), cgst: 0, sgst: 0 };
+      } else if (currentSection === 'sec6_rcm_itc') {
+        entry.rcmItcClaimed3b = read4(1);
+        if (
+          entry.rcm3b.igst === 0 &&
+          entry.rcm3b.cgst === 0 &&
+          entry.rcm3b.sgst === 0
+        ) {
+          entry.rcm3b = read4(5);
+        }
+      }
+    }
+  }
+
+  const months = Array.from(byMonth.values()).sort((a, b) => a.monthKey.localeCompare(b.monthKey));
+  if (months.length === 0) {
+    throw new Error(
+      `Could not find monthly Tax Period rows in "${fileName}". Please upload the GST Portal "Tax liabilities and ITC Comparison" Excel/CSV export.`,
+    );
+  }
+
+  const totals = createEmptyTaxCompMonth('TOTAL');
+  totals.monthLabel = 'TOTAL (FY)';
+  totals.fyIndex = 99;
+  for (const m of months) {
+    totals.summaryLiability1 = addBreakdowns(totals.summaryLiability1, m.summaryLiability1);
+    totals.summaryPaid3b = addBreakdowns(totals.summaryPaid3b, m.summaryPaid3b);
+    totals.drc03Paid = addBreakdowns(totals.drc03Paid, m.drc03Paid);
+    totals.outward3b = addBreakdowns(totals.outward3b, m.outward3b);
+    totals.outward1 = addBreakdowns(totals.outward1, m.outward1);
+    totals.rcm3b = addBreakdowns(totals.rcm3b, m.rcm3b);
+    totals.rcm2b = addBreakdowns(totals.rcm2b, m.rcm2b);
+    totals.exportSez3b = addBreakdowns(totals.exportSez3b, m.exportSez3b);
+    totals.exportSez1 = addBreakdowns(totals.exportSez1, m.exportSez1);
+    totals.itc3bExclReversal = addBreakdowns(totals.itc3bExclReversal, m.itc3bExclReversal);
+    totals.itc2bNonRcm = addBreakdowns(totals.itc2bNonRcm, m.itc2bNonRcm);
+    totals.itc3bConsideringReversal = addBreakdowns(totals.itc3bConsideringReversal, m.itc3bConsideringReversal);
+    totals.itcReversed4bDerived = addBreakdowns(totals.itcReversed4bDerived, m.itcReversed4bDerived);
+    totals.importGoods3b = addBreakdowns(totals.importGoods3b, m.importGoods3b);
+    totals.importGoods2b = addBreakdowns(totals.importGoods2b, m.importGoods2b);
+    totals.rcmItcClaimed3b = addBreakdowns(totals.rcmItcClaimed3b, m.rcmItcClaimed3b);
+  }
+
+  return {
+    gstin: gstin || undefined,
+    legalName: legalName || undefined,
+    tradeName: tradeName || undefined,
+    financialYear,
+    months,
+    totals,
   };
 }
 
@@ -6170,6 +6440,7 @@ export function buildGstr9WorkingRows(
   table8aRegister: Table8aRegisterSummary | null,
   hsnOutward: HsnSummaryItem[] = [],
   table9Rows: Gstr9Table9Row[] = [],
+  taxLiabilitySummary: TaxLiabilityComparisonSummary | null = null,
 ): Gstr9WorkingRow[] {
   const taxTotal = (b: TaxBreakdown) => round2(b.igst + b.cgst + b.sgst);
   const annSales3b = sumAnnualField(months, (m) => m.salesGstr3b);
@@ -6229,7 +6500,12 @@ export function buildGstr9WorkingRows(
   const row4bVal = hasSectionSplits
     ? g1Breakup.b2b
     : subtractBreakdowns(addBreakdowns(outwardSuggested, cn4iVal), dn4jVal);
-  const row4cVal = g1Breakup.exports;
+  const row4cVal =
+    taxTotal(g1Breakup.exports) > 0 || g1Breakup.exports.taxableValue > 0
+      ? g1Breakup.exports
+      : taxLiabilitySummary
+        ? taxLiabilitySummary.totals.exportSez1
+        : emptyBreakdown();
   const row4dVal = g1Breakup.sez;
   const row4eVal = g1Breakup.deemedExports;
   const row4fVal = g1Breakup.advances;
@@ -6262,7 +6538,11 @@ export function buildGstr9WorkingRows(
   };
 
   // Table 6 (ITC Availed)
-  const total3bItc = addBreakdowns(addBreakdowns(ann3bOtherItc.sum, annRcmClaim.sum), ann3bReclaimed4d1.sum);
+  const impg3b = taxLiabilitySummary ? taxLiabilitySummary.totals.importGoods3b : emptyBreakdown();
+  const total3bItc = addBreakdowns(
+    addBreakdowns(addBreakdowns(ann3bOtherItc.sum, annRcmClaim.sum), ann3bReclaimed4d1.sum),
+    impg3b,
+  );
   const table6aVal =
     gstr9System && taxTotal(gstr9System.table6aItc3b) > 0 ? gstr9System.table6aItc3b : total3bItc;
   const table6a1Val = emptyBreakdown();
@@ -6270,7 +6550,7 @@ export function buildGstr9WorkingRows(
   const table6bVal = ann3bOtherItc.sum;
   const table6cVal = emptyBreakdown();
   const table6dVal = annRcmClaim.sum;
-  const table6eVal = emptyBreakdown();
+  const table6eVal = impg3b;
   const table6fVal = emptyBreakdown();
   const table6gVal = emptyBreakdown();
   const table6hVal = ann3bReclaimed4d1.sum;
@@ -6489,6 +6769,7 @@ export function buildDrc03Checklist(
   gstr9System: Gstr9SystemSummary | null,
   table8aRegister: Table8aRegisterSummary | null,
   transactionMismatches: TransactionMismatchItem[],
+  taxLiabilitySummary: TaxLiabilityComparisonSummary | null = null,
 ): Drc03ActionItem[] {
   const taxTotal = (b: TaxBreakdown) => round2(b.igst + b.cgst + b.sgst);
   const annSales3b = sumAnnualField(months, (m) => m.salesGstr3b);
@@ -6640,6 +6921,37 @@ export function buildDrc03Checklist(
     });
   }
 
+  // 7. GST Portal Tax Liability & ITC Comparison Summary Check
+  if (taxLiabilitySummary) {
+    const liab1 = taxTotal(taxLiabilitySummary.totals.summaryLiability1);
+    const paid3b = taxTotal(taxLiabilitySummary.totals.summaryPaid3b);
+    const drc03 = taxTotal(taxLiabilitySummary.totals.drc03Paid);
+    const rcm3b = taxTotal(taxLiabilitySummary.totals.rcm3b);
+    const netDiff = round2(paid3b + drc03 - liab1);
+    const isOnlyRcmExcess = netDiff > 10 && Math.abs(netDiff - rcm3b) <= 500;
+    checks.push({
+      id: 'drc03-portal-comp',
+      category: 'GST Portal Tax Comparison',
+      checkTitle: 'Portal Liability Paid (3B + DRC-03) vs GSTR-1/2B Liability',
+      severity: netDiff < -10 ? 'critical' : netDiff > 10 && !isOnlyRcmExcess ? 'minor' : 'match',
+      amountImpact: netDiff,
+      statusLabel:
+        netDiff < -10
+          ? 'Shortfall in 3B'
+          : isOnlyRcmExcess
+            ? 'RCM Difference (Balanced)'
+            : netDiff > 10
+              ? 'Excess Paid in 3B'
+              : 'Matched 100%',
+      recommendedAction:
+        netDiff < -10
+          ? `Portal Comparison shows shortfall of ₹${Math.abs(netDiff).toLocaleString('en-IN')} between GSTR-1/2B and GSTR-3B — verify or pay via DRC-03.`
+          : isOnlyRcmExcess
+            ? `Difference of ₹${netDiff.toLocaleString('en-IN')} matches RCM declared in 3B Table 3.1(d) (₹${rcm3b.toLocaleString('en-IN')}) not auto-drafted in 2B.`
+            : `GST Portal Liability Summary balanced (DRC-03 paid: ₹${drc03.toLocaleString('en-IN')}).`,
+    });
+  }
+
   return checks;
 }
 
@@ -6657,6 +6969,7 @@ export async function runGstExtractionPipeline(inputs: ExtractionInputs): Promis
   gstr9Table9Rows: Gstr9Table9Row[];
   gstr9HsnOutward: HsnSummaryItem[];
   gstr9HsnInward: HsnSummaryItem[];
+  taxLiabilitySummary: TaxLiabilityComparisonSummary | null;
   drc03Checklist: Drc03ActionItem[];
 }> {
   const sources: ParsedSourceInfo[] = [];
@@ -6677,6 +6990,8 @@ export async function runGstExtractionPipeline(inputs: ExtractionInputs): Promis
   const table8aItems: ExtractedInvoiceRow[] = [];
   let table8aRegister: Table8aRegisterSummary | null = null;
   let gstr9System: Gstr9SystemSummary | null = null;
+  let taxLiabilitySummary: TaxLiabilityComparisonSummary | null = null;
+  const taxCompMap = new Map<string, TaxLiabilityComparisonMonth>();
 
   const rawHsnOutward: HsnSummaryItem[] = [];
   await Promise.all([
@@ -6872,6 +7187,30 @@ export async function runGstExtractionPipeline(inputs: ExtractionInputs): Promis
         details: `Table 4N Taxable ₹${extracted.table4Outward.taxableValue.toLocaleString('en-IN')} · Table 6A ITC ₹${t6aTax.toLocaleString('en-IN')} · Table 8A ₹${t8aTax.toLocaleString('en-IN')}`,
       });
     }),
+    mapWithConcurrency(inputs.taxLiabilityFiles ?? [], 2, async (file) => {
+      const extracted = await extractTaxLiabilityComparisonFile(file.buffer, file.fileName, file.mimeType);
+      taxLiabilitySummary = extracted;
+      for (const m of extracted.months) {
+        taxCompMap.set(m.monthKey, m);
+      }
+      const tot3bNetItc = round2(
+        extracted.totals.itc3bConsideringReversal.igst +
+          extracted.totals.itc3bConsideringReversal.cgst +
+          extracted.totals.itc3bConsideringReversal.sgst,
+      );
+      const totRev = round2(
+        extracted.totals.itcReversed4bDerived.igst +
+          extracted.totals.itcReversed4bDerived.cgst +
+          extracted.totals.itcReversed4bDerived.sgst,
+      );
+      sources.push({
+        fileType: 'tax_liability_comparison',
+        fileName: file.fileName,
+        detectedMonths: extracted.months.map((m) => m.monthKey),
+        targetSection: '12-Month Portal Comparison, Sheet 1 Fallback, Net 3B ITC & GSTR-9 Auto-Fill',
+        details: `${extracted.months.length} month(s) (FY ${extracted.financialYear}) · Net 3B ITC ₹${tot3bNetItc.toLocaleString('en-IN')} · 4(B) Reversal ₹${totRev.toLocaleString('en-IN')}`,
+      });
+    }),
   ]);
 
   const allDetectedMonths = new Set<string>([
@@ -6883,6 +7222,7 @@ export async function runGstExtractionPipeline(inputs: ExtractionInputs): Promis
     ...tallySalesCnMap.keys(),
     ...tallyPurchaseMap.keys(),
     ...tallyPurchaseDnMap.keys(),
+    ...taxCompMap.keys(),
   ]);
 
   let targetMonths: string[];
@@ -6932,6 +7272,7 @@ export async function runGstExtractionPipeline(inputs: ExtractionInputs): Promis
     const g1 = gstr1Map.get(monthKey);
     const g2b = gstr2bMap.get(monthKey);
     const cdnr2b = cdnr2bMap.get(monthKey);
+    const tc = taxCompMap.get(monthKey);
     const tSalesGross = tallySalesMap.get(monthKey);
     const tSalesCn = tallySalesCnMap.get(monthKey);
     const tPurchaseGross = tallyPurchaseMap.get(monthKey);
@@ -6942,31 +7283,77 @@ export async function runGstExtractionPipeline(inputs: ExtractionInputs): Promis
         ? subtractBreakdowns(tSalesGross ?? emptyBreakdown(), tSalesCn ?? emptyBreakdown())
         : null;
 
-    const totalRev3b = g3b ? addBreakdowns(g3b.table4b1, g3b.table4b2) : null;
-    const netItc3b = g3b && totalRev3b ? subtractBreakdowns(g3b.table4a5, totalRev3b) : null;
+    // Fallback to Portal Tax Liability & ITC Comparison sheet when individual monthly files weren't uploaded
+    const salesGstr3b = g3b
+      ? g3b.table31a
+      : tc
+        ? addBreakdowns(tc.outward3b, tc.exportSez3b)
+        : null;
+    const salesGstr1 = g1
+      ? g1.totalLiabilityOutward
+      : tc
+        ? addBreakdowns(tc.outward1, tc.exportSez1)
+        : null;
+    const inwardGstr2b = g2b
+      ? g2b
+      : tc
+        ? addBreakdowns(tc.itc2bNonRcm, tc.importGoods2b)
+        : null;
+    const inwardGstr3bItc = g3b ? g3b.table4a5 : tc ? tc.itc3bExclReversal : null;
+
+    const g3bHasRev = Boolean(
+      g3b &&
+        (g3b.table4b1.igst !== 0 ||
+          g3b.table4b1.cgst !== 0 ||
+          g3b.table4b1.sgst !== 0 ||
+          g3b.table4b2.igst !== 0 ||
+          g3b.table4b2.cgst !== 0 ||
+          g3b.table4b2.sgst !== 0),
+    );
+    const itcReversed4b1 = g3bHasRev
+      ? g3b!.table4b1
+      : tc && (tc.itcReversed4bDerived.igst !== 0 || tc.itcReversed4bDerived.cgst !== 0 || tc.itcReversed4bDerived.sgst !== 0)
+        ? tc.itcReversed4bDerived
+        : g3b
+          ? g3b.table4b1
+          : tc
+            ? tc.itcReversed4bDerived
+            : null;
+    const itcReversed4b2 = g3b ? g3b.table4b2 : tc ? emptyBreakdown() : null;
+
+    const totalRevForNet =
+      itcReversed4b1 || itcReversed4b2
+        ? addBreakdowns(itcReversed4b1 ?? emptyBreakdown(), itcReversed4b2 ?? emptyBreakdown())
+        : null;
+    const netItc3b =
+      inwardGstr3bItc && totalRevForNet
+        ? subtractBreakdowns(inwardGstr3bItc, totalRevForNet)
+        : tc
+          ? tc.itc3bConsideringReversal
+          : null;
     if (netItc3b) netItc3b.taxableValue = 0;
 
     return {
       monthKey,
       monthLabel: meta.monthLabel,
       fyIndex: meta.fyIndex,
-      salesGstr3b: g3b ? g3b.table31a : null,
-      salesGstr1: g1 ? g1.totalLiabilityOutward : null,
+      salesGstr3b,
+      salesGstr1,
       gstr1Breakup: g1?.outwardBreakup ?? null,
       salesTally: netSalesTally,
       salesCreditNoteTally: tSalesCn ?? (tSalesGross ? emptyBreakdown() : null),
-      inwardGstr2b: g2b ?? null,
-      creditNote2b: g2b || cdnr2b ? cdnr2b ?? emptyBreakdown() : null,
-      inwardGstr3bItc: g3b ? g3b.table4a5 : null,
-      itcReversed4b1: g3b ? g3b.table4b1 : null,
-      itcReversed4b2: g3b ? g3b.table4b2 : null,
+      inwardGstr2b,
+      creditNote2b: g2b || cdnr2b ? cdnr2b ?? emptyBreakdown() : tc ? emptyBreakdown() : null,
+      inwardGstr3bItc,
+      itcReversed4b1,
+      itcReversed4b2,
       netItc3b,
       itcReclaimed4d1: g3b?.table4d1 ?? null,
       creditNote3bItc: g3b ? g3b.creditNoteItc : null,
       purchaseTally: tPurchaseGross ?? (tPurchaseDn ? emptyBreakdown() : null),
       creditNoteTally: tPurchaseDn ?? (tPurchaseGross ? emptyBreakdown() : null),
-      rcmDeclared3b: g3b ? g3b.table31d : null,
-      rcmClaimed3b: g3b ? g3b.table4a3 : null,
+      rcmDeclared3b: g3b ? g3b.table31d : tc ? tc.rcm3b : null,
+      rcmClaimed3b: g3b ? g3b.table4a3 : tc ? tc.rcmItcClaimed3b : null,
       taxPayment3b: g3b?.taxPayment3b ?? null,
     };
   });
@@ -7018,8 +7405,15 @@ export async function runGstExtractionPipeline(inputs: ExtractionInputs): Promis
     table8aRegister,
     gstr9HsnOutward,
     gstr9Table9Rows,
+    taxLiabilitySummary,
   );
-  const drc03Checklist = buildDrc03Checklist(months, gstr9System, table8aRegister, transactionMismatches);
+  const drc03Checklist = buildDrc03Checklist(
+    months,
+    gstr9System,
+    table8aRegister,
+    transactionMismatches,
+    taxLiabilitySummary,
+  );
 
   return {
     months,
@@ -7035,6 +7429,7 @@ export async function runGstExtractionPipeline(inputs: ExtractionInputs): Promis
     gstr9Table9Rows,
     gstr9HsnOutward,
     gstr9HsnInward,
+    taxLiabilitySummary,
     drc03Checklist,
   };
 }

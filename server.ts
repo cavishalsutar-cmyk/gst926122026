@@ -37,6 +37,7 @@ import type {
   ParsedSourceInfo,
   ReconciliationResponse,
   Table8aRegisterSummary,
+  TaxLiabilityComparisonSummary,
   TransactionMismatchItem,
   VarianceFlag,
   VendorRecoSummaryItem,
@@ -150,6 +151,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<{
     { name: 'tallyDebitNoteFiles', maxCount: 60 },
     { name: 'table8aFiles', maxCount: 60 },
     { name: 'gstr9SystemFiles', maxCount: 30 },
+    { name: 'taxLiabilityFiles', maxCount: 15 },
     { name: 'gstr3bPdfs', maxCount: 60 },
     { name: 'gstr1Pdfs', maxCount: 60 },
     { name: 'gstr2bExcels', maxCount: 60 },
@@ -197,6 +199,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<{
       const tallyDebitNoteFiles = toInputFiles(files.tallyDebitNoteFiles);
       const table8aFiles = toInputFiles(files.table8aFiles);
       const gstr9SystemFiles = toInputFiles(files.gstr9SystemFiles);
+      const taxLiabilityFiles = toInputFiles(files.taxLiabilityFiles);
       const templateFile = (files.comparisonTemplate || [])[0];
 
       if (
@@ -208,10 +211,11 @@ export async function startServer(options: StartServerOptions = {}): Promise<{
         tallyCreditNoteFiles.length === 0 &&
         tallyDebitNoteFiles.length === 0 &&
         table8aFiles.length === 0 &&
-        gstr9SystemFiles.length === 0
+        gstr9SystemFiles.length === 0 &&
+        taxLiabilityFiles.length === 0
       ) {
         return res.status(400).json({
-          error: 'Please upload at least one GST return, 8A Register, GSTR-9 System file, or Tally register (Excel, CSV, or PDF).',
+          error: 'Please upload at least one GST return, Portal Tax Comparison, 8A Register, GSTR-9 System file, or Tally register (Excel, CSV, or PDF).',
         });
       }
 
@@ -226,6 +230,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<{
         tallyDebitNoteFiles,
         table8aFiles,
         gstr9SystemFiles,
+        taxLiabilityFiles,
       });
 
       const wbResult = await populateComparisonWorkbook(
@@ -242,6 +247,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<{
           gstr9WorkingRows: extraction.gstr9WorkingRows,
           gstr9Table9Rows: extraction.gstr9Table9Rows,
           gstr9HsnOutward: extraction.gstr9HsnOutward,
+          taxLiabilitySummary: extraction.taxLiabilitySummary,
           drc03Checklist: extraction.drc03Checklist,
         },
       );
@@ -274,6 +280,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<{
         varianceSheetName: wbResult.varianceSheetName,
         transactionSheetName: wbResult.transactionSheetName,
         reversalSheetName: wbResult.reversalSheetName,
+        portalComparisonSheetName: wbResult.portalComparisonSheetName,
         generatedSheets: wbResult.generatedSheets,
         months: extraction.months,
         variances: extraction.variances,
@@ -288,6 +295,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<{
         gstr9Table9Rows: extraction.gstr9Table9Rows,
         gstr9HsnOutward: extraction.gstr9HsnOutward,
         gstr9HsnInward: extraction.gstr9HsnInward,
+        taxLiabilitySummary: extraction.taxLiabilitySummary,
         drc03Checklist: extraction.drc03Checklist,
         workbookBase64:
           wbResult.buffer.length <= 2 * 1024 * 1024 ? wbResult.buffer.toString('base64') : undefined,
@@ -324,6 +332,8 @@ export async function startServer(options: StartServerOptions = {}): Promise<{
       const variances = parseOpt<VarianceFlag[]>(req.body?.variances);
       const transactionMismatches = parseOpt<TransactionMismatchItem[]>(req.body?.transactionMismatches) ?? [];
       const rawHsnOutward = parseOpt<HsnSummaryItem[]>(req.body?.gstr9HsnOutward) ?? [];
+      const taxLiabilitySummary =
+        parseOpt<TaxLiabilityComparisonSummary | null>(req.body?.taxLiabilitySummary) ?? null;
       const gstr9RecoLines =
         gstr9System || table8aRegister || (rawRecoLines && rawRecoLines.length > 0)
           ? buildGstr9RecoLines(months, gstr9System, table8aRegister)
@@ -336,12 +346,14 @@ export async function startServer(options: StartServerOptions = {}): Promise<{
         table8aRegister,
         rawHsnOutward,
         gstr9Table9Rows,
+        taxLiabilitySummary,
       );
       const drc03Checklist: Drc03ActionItem[] = buildDrc03Checklist(
         months,
         gstr9System,
         table8aRegister,
         transactionMismatches,
+        taxLiabilitySummary,
       );
 
       if (!Array.isArray(months) || months.length === 0) {
@@ -362,6 +374,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<{
           gstr9WorkingRows,
           gstr9Table9Rows,
           gstr9HsnOutward: rawHsnOutward,
+          taxLiabilitySummary,
           drc03Checklist,
         },
       );

@@ -2,6 +2,7 @@ import { AlertCircle, CheckCircle2, Download, FileCheck2, KeyRound, Loader2, Pla
 import React, { useEffect, useMemo, useState } from 'react';
 import { Gstr9Summary } from './components/Gstr9Summary';
 import { ItcReversalReport } from './components/ItcReversalReport';
+import { PortalLiabilityComparison } from './components/PortalLiabilityComparison';
 import { SummaryTables } from './components/SummaryTables';
 import { TransactionMismatchTable } from './components/TransactionMismatchTable';
 import { UploadSlot } from './components/UploadSlot';
@@ -21,6 +22,7 @@ const SOURCE_TYPE_LABELS: Record<ParsedSourceInfo['fileType'], string> = {
   comparison_template: '8. Comparison Template',
   table8a_register: '9. Table 8A Register',
   gstr9_system: '10. GSTR-9 System Generated',
+  tax_liability_comparison: '11. Portal Liability & ITC Comparison',
 };
 
 const MAPPING_RULES = [
@@ -104,6 +106,7 @@ export default function App() {
   const [comparisonTemplate, setComparisonTemplate] = useState<File[]>([]);
   const [table8aFiles, setTable8aFiles] = useState<File[]>([]);
   const [gstr9SystemFiles, setGstr9SystemFiles] = useState<File[]>([]);
+  const [taxLiabilityFiles, setTaxLiabilityFiles] = useState<File[]>([]);
 
   const [isProcessing, setIsProcessing] = useState(false);
   const [isLoadingSamples, setIsLoadingSamples] = useState(false);
@@ -162,7 +165,8 @@ export default function App() {
     tallyCreditNoteFiles.length +
     tallyDebitNoteFiles.length +
     table8aFiles.length +
-    gstr9SystemFiles.length;
+    gstr9SystemFiles.length +
+    taxLiabilityFiles.length;
 
   const kpiTotals = useMemo(() => {
     if (!result) return null;
@@ -259,6 +263,7 @@ export default function App() {
     setComparisonTemplate([]);
     setTable8aFiles([]);
     setGstr9SystemFiles([]);
+    setTaxLiabilityFiles([]);
     setResult(null);
     setErrorMessage(null);
   };
@@ -284,6 +289,7 @@ export default function App() {
       tallyDebitNoteFiles.forEach((f) => formData.append('tallyDebitNoteFiles', f));
       table8aFiles.forEach((f) => formData.append('table8aFiles', f));
       gstr9SystemFiles.forEach((f) => formData.append('gstr9SystemFiles', f));
+      taxLiabilityFiles.forEach((f) => formData.append('taxLiabilityFiles', f));
       if (comparisonTemplate[0]) {
         formData.append('comparisonTemplate', comparisonTemplate[0]);
       }
@@ -475,6 +481,9 @@ export default function App() {
       }
       if (result.gstr9HsnOutward) {
         formData.append('gstr9HsnOutward', JSON.stringify(result.gstr9HsnOutward));
+      }
+      if (result.taxLiabilitySummary) {
+        formData.append('taxLiabilitySummary', JSON.stringify(result.taxLiabilitySummary));
       }
       if (comparisonTemplate[0]) {
         formData.append('comparisonTemplate', comparisonTemplate[0]);
@@ -728,6 +737,17 @@ export default function App() {
                 targetHint="GSTR-9 Filing & 8A Reco"
                 optional
               />
+              <UploadSlot
+                title="11. Tax Liability & ITC Comparison (GST Site)"
+                subtitle='Portal "Tax liabilities and ITC Comparison" Excel/CSV — fills all 12 months (3.1a, 3.1b, 3.1d RCM, 4A5, 4B Reversal, Net ITC & DRC-03).'
+                accept=".csv,.xlsx,.xls,text/csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/vnd.ms-excel"
+                formatLabel="CSV or Excel"
+                multiple
+                files={taxLiabilityFiles}
+                onFilesChange={setTaxLiabilityFiles}
+                targetHint="Portal Liability vs 3B-2B"
+                optional
+              />
             </div>
 
             <div className="flex flex-wrap items-center justify-between gap-4 bg-white border border-slate-200 rounded-lg px-5 py-4">
@@ -789,7 +809,8 @@ export default function App() {
                   {result.varianceSheetName ? ` + "${result.varianceSheetName}"` : ''}
                   {result.reversalSheetName ? ` + "${result.reversalSheetName}"` : ''}
                   {result.transactionSheetName ? ` + "${result.transactionSheetName}"` : ''}
-                  {result.gstr9SheetName ? ` + "${result.gstr9SheetName}"` : ''} · Totals & Differences calculated
+                  {result.gstr9SheetName ? ` + "${result.gstr9SheetName}"` : ''}
+                  {result.portalComparisonSheetName ? ` + "${result.portalComparisonSheetName}"` : ''} · Totals & Differences calculated
                 </p>
               </div>
               <div className="flex items-center gap-3 shrink-0">
@@ -989,6 +1010,15 @@ export default function App() {
                 reversalSheetName={result.reversalSheetName}
               />
             </section>
+
+            {result.taxLiabilitySummary && (
+              <section id="portal-comparison" className="scroll-mt-16">
+                <PortalLiabilityComparison
+                  summary={result.taxLiabilitySummary}
+                  sheetName={result.portalComparisonSheetName}
+                />
+              </section>
+            )}
 
             {/* Variance Audit Section */}
             <section id="variances" className="space-y-4">

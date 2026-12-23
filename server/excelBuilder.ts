@@ -10,6 +10,7 @@ import type {
   MonthlyGstRecord,
   Table8aRegisterSummary,
   TaxBreakdown,
+  TaxLiabilityComparisonSummary,
   TransactionMismatchItem,
   VarianceFlag,
   VendorRecoSummaryItem,
@@ -332,6 +333,7 @@ export interface Gstr9WorkbookPayload {
   gstr9WorkingRows?: Gstr9WorkingRow[];
   gstr9Table9Rows?: Gstr9Table9Row[];
   gstr9HsnOutward?: HsnSummaryItem[];
+  taxLiabilitySummary?: TaxLiabilityComparisonSummary | null;
   drc03Checklist?: Drc03ActionItem[];
 }
 
@@ -342,6 +344,7 @@ const WORKING_SHEET_NAME = 'GSTR-9 Working (Tables 4-19)';
 const OUTWARD_SHEET_NAME = 'Outward Sales Reco';
 const ITC_RCM_SHEET_NAME = 'ITC & RCM Reco';
 const REVERSAL_SHEET_NAME = 'ITC Reversal & Net 3B ITC';
+const PORTAL_COMP_SHEET_NAME = 'Portal Liability vs 3B-2B';
 const VENDOR_SHEET_NAME = 'Vendor-Wise ITC & 8A Reco';
 const DRC03_SHEET_NAME = 'DRC-03 & Filing Checklist';
 
@@ -1841,6 +1844,106 @@ function writeItcReversalSheet(wb: ExcelJS.Workbook, months: MonthlyGstRecord[])
   return REVERSAL_SHEET_NAME;
 }
 
+function writePortalTaxComparisonSheet(
+  wb: ExcelJS.Workbook,
+  summary: TaxLiabilityComparisonSummary,
+): string {
+  const existing = wb.getWorksheet(PORTAL_COMP_SHEET_NAME);
+  if (existing) wb.removeWorksheet(existing.id);
+
+  const s = wb.addWorksheet(PORTAL_COMP_SHEET_NAME);
+  s.mergeCells('B2:P2');
+  s.getCell('B2').value = `GST PORTAL TAX LIABILITIES & ITC COMPARISON SCHEDULE — FY ${summary.financialYear}${summary.gstin ? ` (${summary.gstin})` : ''}`;
+  styleHeaderCell(s.getCell('B2'), 'FF0F172A');
+  s.getRow(2).height = 28;
+
+  const headers = [
+    'Tax Period',
+    'GSTR-1/2B Liability Tax',
+    'GSTR-3B Paid Tax',
+    'Shortfall/Excess (Liab)',
+    'Outward 3B (3.1a)',
+    'Outward GSTR-1',
+    'RCM 3B (3.1d)',
+    'RCM 2B Auto-Drafted',
+    'RCM ITC Claimed (4A3)',
+    '2B Non-RCM ITC',
+    '3B Gross ITC (Excl Rev)',
+    'ITC Reversed 4(B)',
+    '3B Net ITC (Incl Rev)',
+    'Net ITC Diff (3B Net - 2B)',
+    'Cumulative Net ITC Diff',
+    'DRC-03 Paid',
+  ];
+  const cols = ['B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'K', 'L', 'M', 'N', 'O', 'P', 'Q'];
+  s.unMergeCells('B2:P2');
+  s.mergeCells('B2:Q2');
+  cols.forEach((col, i) => {
+    s.getCell(`${col}4`).value = headers[i];
+    styleHeaderCell(s.getCell(`${col}4`), 'FF334155');
+  });
+
+  const taxSum = (b: TaxBreakdown) => round2(b.igst + b.cgst + b.sgst);
+  let r = 5;
+  let cumNetItcDiff = 0;
+  const sums = new Array<number>(15).fill(0);
+
+  for (const m of summary.months) {
+    const l1 = taxSum(m.summaryLiability1);
+    const p3 = taxSum(m.summaryPaid3b);
+    const liabDiff = round2(p3 - l1);
+    const o3 = taxSum(m.outward3b);
+    const o1 = taxSum(m.outward1);
+    const rcm3 = taxSum(m.rcm3b);
+    const rcm2 = taxSum(m.rcm2b);
+    const rcm4a3 = taxSum(m.rcmItcClaimed3b);
+    const itc2b = taxSum(m.itc2bNonRcm);
+    const itc3Ex = taxSum(m.itc3bExclReversal);
+    const rev4b = taxSum(m.itcReversed4bDerived);
+    const itc3Net = taxSum(m.itc3bConsideringReversal);
+    const netItcDiff = round2(itc3Net - itc2b);
+    cumNetItcDiff = round2(cumNetItcDiff + netItcDiff);
+    const drc = taxSum(m.drc03Paid);
+
+    const hasRev = rev4b !== 0;
+    const bg = liabDiff < -10 ? 'FFFFF1F2' : hasRev ? 'FFECFDF5' : undefined;
+
+    s.getCell(`B${r}`).value = m.monthLabel;
+    styleDataCell(s.getCell(`B${r}`), false, false, bg);
+    const vals = [l1, p3, liabDiff, o3, o1, rcm3, rcm2, rcm4a3, itc2b, itc3Ex, rev4b, itc3Net, netItcDiff, cumNetItcDiff, drc];
+    vals.forEach((v, i) => {
+      const col = cols[i + 1];
+      if (col === 'E') setFormulaWithResult(s.getCell(`${col}${r}`), `D${r}-C${r}`, v);
+      else if (col === 'N') setFormulaWithResult(s.getCell(`${col}${r}`), `L${r}-M${r}`, v);
+      else if (col === 'O') setFormulaWithResult(s.getCell(`${col}${r}`), `N${r}-K${r}`, v);
+      else s.getCell(`${col}${r}`).value = v;
+      styleDataCell(s.getCell(`${col}${r}`), true, col === 'N' || (col === 'M' && v !== 0), bg);
+      if (i < 13 || i === 14) sums[i] = round2(sums[i] + v);
+    });
+    sums[13] = cumNetItcDiff;
+    r++;
+  }
+
+  const lastRow = Math.max(5, r - 1);
+  s.getCell(`B${r}`).value = 'TOTAL (FY)';
+  styleDataCell(s.getCell(`B${r}`), false, true, 'FFE2E8F0');
+  cols.slice(1).forEach((col, i) => {
+    if (col === 'P') {
+      s.getCell(`${col}${r}`).value = cumNetItcDiff;
+    } else {
+      setFormulaWithResult(s.getCell(`${col}${r}`), `SUM(${col}5:${col}${lastRow})`, sums[i]);
+    }
+    styleDataCell(s.getCell(`${col}${r}`), true, true, col === 'N' ? 'FFD1FAE5' : 'FFE2E8F0');
+  });
+
+  cols.forEach((col, idx) => {
+    s.getColumn(col).width = idx === 0 ? 18 : 18;
+  });
+  s.getColumn('A').width = 4;
+
+  return PORTAL_COMP_SHEET_NAME;
+}
+
 function writeVendorRecoSheet(wb: ExcelJS.Workbook, vendors: VendorRecoSummaryItem[]): string {
   const existing = wb.getWorksheet(VENDOR_SHEET_NAME);
   if (existing) wb.removeWorksheet(existing.id);
@@ -2212,6 +2315,7 @@ export async function populateComparisonWorkbook(
   varianceSheetName?: string;
   transactionSheetName?: string;
   reversalSheetName?: string;
+  portalComparisonSheetName?: string;
   generatedSheets: string[];
   usedUploadedTemplate: boolean;
   warnings: string[];
@@ -2318,6 +2422,9 @@ export async function populateComparisonWorkbook(
   }
 
   const varianceSheetName = writeVarianceAndGrandTotalsSheet(wb, months, gstr9Payload?.variances ?? []);
+  const portalComparisonSheetName = gstr9Payload?.taxLiabilitySummary
+    ? writePortalTaxComparisonSheet(wb, gstr9Payload.taxLiabilitySummary)
+    : undefined;
   const transactionSheetName =
     gstr9Payload?.transactionMismatches && gstr9Payload.transactionMismatches.length > 0
       ? writeTransactionMismatchSheet(wb, gstr9Payload.transactionMismatches)
@@ -2336,6 +2443,7 @@ export async function populateComparisonWorkbook(
     varianceSheetName,
     transactionSheetName,
     reversalSheetName,
+    portalComparisonSheetName,
     generatedSheets: wb.worksheets.map((ws) => ws.name),
     usedUploadedTemplate,
     warnings,

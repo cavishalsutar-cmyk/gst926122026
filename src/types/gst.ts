@@ -113,6 +113,7 @@ export interface ParsedSourceInfo {
     | 'tally_debit_note'
     | 'table8a_register'
     | 'gstr9_system'
+    | 'tax_liability_comparison'
     | 'comparison_template';
   fileName: string;
   detectedMonths: string[];
@@ -258,6 +259,37 @@ export interface Drc03ActionItem {
   recommendedAction: string;
 }
 
+export interface TaxLiabilityComparisonMonth {
+  monthKey: string;
+  monthLabel: string;
+  fyIndex: number;
+  summaryLiability1: TaxBreakdown;
+  summaryPaid3b: TaxBreakdown;
+  drc03Paid: TaxBreakdown;
+  outward3b: TaxBreakdown; // Sec 1: 3B 3.1(a)
+  outward1: TaxBreakdown; // Sec 1: GSTR-1 outward
+  rcm3b: TaxBreakdown; // Sec 2: 3B 3.1(d)
+  rcm2b: TaxBreakdown; // Sec 2: GSTR-2B RCM auto-drafted
+  exportSez3b: TaxBreakdown; // Sec 3: 3B 3.1(b)
+  exportSez1: TaxBreakdown; // Sec 3: GSTR-1 6A/6B
+  itc3bExclReversal: TaxBreakdown; // Sec 4: 4A(4)+4A(5)-4D(1)
+  itc2bNonRcm: TaxBreakdown; // Sec 4: GSTR-2B non-RCM
+  itc3bConsideringReversal: TaxBreakdown; // Sec 4: 3B net after 4B(1)+4B(2)
+  itcReversed4bDerived: TaxBreakdown; // Sec 4: Gross - Considering Reversal
+  importGoods3b: TaxBreakdown; // Sec 5: 4A(1)
+  importGoods2b: TaxBreakdown; // Sec 5: IMPG
+  rcmItcClaimed3b: TaxBreakdown; // Sec 6: 4A(2)+4A(3)
+}
+
+export interface TaxLiabilityComparisonSummary {
+  gstin?: string;
+  legalName?: string;
+  tradeName?: string;
+  financialYear: string;
+  months: TaxLiabilityComparisonMonth[];
+  totals: TaxLiabilityComparisonMonth;
+}
+
 export interface ReconciliationResponse {
   targetScope: string;
   usedUploadedTemplate: boolean;
@@ -276,6 +308,8 @@ export interface ReconciliationResponse {
   gstr9Table9Rows?: Gstr9Table9Row[];
   gstr9HsnOutward?: HsnSummaryItem[];
   gstr9HsnInward?: HsnSummaryItem[];
+  taxLiabilitySummary?: TaxLiabilityComparisonSummary | null;
+  portalComparisonSheetName?: string;
   drc03Checklist?: Drc03ActionItem[];
   varianceSheetName?: string;
   transactionSheetName?: string;
