@@ -269,6 +269,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<{
         gstr9SheetName: wbResult.gstr9SheetName,
         varianceSheetName: wbResult.varianceSheetName,
         transactionSheetName: wbResult.transactionSheetName,
+        reversalSheetName: wbResult.reversalSheetName,
         generatedSheets: wbResult.generatedSheets,
         months: extraction.months,
         variances: extraction.variances,

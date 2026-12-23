@@ -168,13 +168,19 @@ export default function App() {
     let gstr3bTaxable = 0;
     let gstr3bTax = 0;
     let itcClaimed = 0;
+    let itcReversed = 0;
+    let netItc3bTotal = 0;
     for (const m of result.months) {
       gstr3bTaxable += m.salesGstr3b?.taxableValue ?? 0;
       gstr3bTax += sumTax(m.salesGstr3b);
-      itcClaimed += sumTax(m.inwardGstr3bItc);
+      const grossM = sumTax(m.inwardGstr3bItc);
+      const revM = sumTax(m.itcReversed4b1) + sumTax(m.itcReversed4b2);
+      itcClaimed += grossM;
+      itcReversed += revM;
+      netItc3bTotal += grossM - revM;
     }
     const flaggedVariances = result.variances.filter((v) => v.severity !== 'match').length;
-    return { gstr3bTaxable, gstr3bTax, itcClaimed, flaggedVariances };
+    return { gstr3bTaxable, gstr3bTax, itcClaimed, itcReversed, netItc3bTotal, flaggedVariances };
   }, [result]);
 
   const handleLoadSampleDataset = async () => {
@@ -349,6 +355,9 @@ export default function App() {
     };
     const net2b = subB(m.inwardGstr2b, m.creditNote2b);
     const netTallyPurchase = subB(m.purchaseTally, m.creditNoteTally);
+    const hasMonthRev =
+      Boolean(m.itcReversed4b1 && (m.itcReversed4b1.igst || m.itcReversed4b1.cgst || m.itcReversed4b1.sgst)) ||
+      Boolean(m.itcReversed4b2 && (m.itcReversed4b2.igst || m.itcReversed4b2.cgst || m.itcReversed4b2.sgst));
     const checks: Array<{
       comparison: string;
       a: TaxBreakdown | null;
@@ -359,6 +368,9 @@ export default function App() {
       { comparison: 'Sales (GSTR-1 vs Tally)', a: m.salesGstr1, b: m.salesTally, compareTaxable: true },
       { comparison: 'Sales (GSTR-3B vs Tally)', a: m.salesGstr3b, b: m.salesTally, compareTaxable: true },
       { comparison: 'ITC (GSTR-2B vs GSTR-3B)', a: net2b, b: m.inwardGstr3bItc, compareTaxable: false },
+      ...(hasMonthRev && m.netItc3b
+        ? [{ comparison: 'ITC Net (GSTR-2B vs 3B Net after 4B)', a: net2b, b: m.netItc3b, compareTaxable: false }]
+        : []),
       { comparison: 'Purchase Tax (GSTR-2B vs Tally)', a: net2b, b: netTallyPurchase, compareTaxable: true },
       { comparison: 'Purchase Tax (GSTR-3B vs Tally)', a: m.inwardGstr3bItc, b: netTallyPurchase, compareTaxable: false },
       { comparison: 'RCM (Declared vs Claimed)', a: m.rcmDeclared3b, b: m.rcmClaimed3b, compareTaxable: false },
@@ -411,7 +423,23 @@ export default function App() {
   ) => {
     setResult((prev) => {
       if (!prev) return prev;
-      const nextMonths = prev.months.map((m) => (m.monthKey === monthKey ? { ...m, [field]: next } : m));
+      const r2 = (n: number) => Math.round((n || 0) * 100) / 100;
+      const nextMonths = prev.months.map((m) => {
+        if (m.monthKey !== monthKey) return m;
+        const updated = { ...m, [field]: next };
+        if (field === 'inwardGstr3bItc' || field === 'itcReversed4b1' || field === 'itcReversed4b2') {
+          const g = updated.inwardGstr3bItc ?? { taxableValue: 0, igst: 0, cgst: 0, sgst: 0 };
+          const r1 = updated.itcReversed4b1 ?? { taxableValue: 0, igst: 0, cgst: 0, sgst: 0 };
+          const r2v = updated.itcReversed4b2 ?? { taxableValue: 0, igst: 0, cgst: 0, sgst: 0 };
+          updated.netItc3b = {
+            taxableValue: 0,
+            igst: r2(g.igst - r1.igst - r2v.igst),
+            cgst: r2(g.cgst - r1.cgst - r2v.cgst),
+            sgst: r2(g.sgst - r1.sgst - r2v.sgst),
+          };
+        }
+        return updated;
+      });
       return {
         ...prev,
         months: nextMonths,
@@ -753,6 +781,7 @@ export default function App() {
                 <p className="text-xs text-slate-600 mt-0.5">
                   Populated {result.months.length} month{result.months.length === 1 ? '' : 's'} on "{result.templateSheetName}"
                   {result.varianceSheetName ? ` + "${result.varianceSheetName}"` : ''}
+                  {result.reversalSheetName ? ` + "${result.reversalSheetName}"` : ''}
                   {result.transactionSheetName ? ` + "${result.transactionSheetName}"` : ''}
                   {result.gstr9SheetName ? ` + "${result.gstr9SheetName}"` : ''} · Totals & Differences calculated
                 </p>
@@ -800,11 +829,15 @@ export default function App() {
                   <p className="mt-1 text-xs text-slate-500">IGST + CGST + SGST (3.1a)</p>
                 </div>
                 <div className="p-4">
-                  <p className="text-xs text-slate-500">GSTR-3B All Other ITC</p>
+                  <p className="text-xs text-slate-500">GSTR-3B All Other ITC (4A5)</p>
                   <p className="mt-1 text-lg font-bold font-mono tabular-nums text-slate-900">
                     ₹{formatInr(kpiTotals.itcClaimed)}
                   </p>
-                  <p className="mt-1 text-xs text-slate-500">Table 4(A)(5) · Turnover 0.00</p>
+                  <p className="mt-1 text-xs text-slate-500">
+                    {kpiTotals.itcReversed !== 0
+                      ? `Less 4(B) ₹${formatInr(kpiTotals.itcReversed)} · Net ₹${formatInr(kpiTotals.netItc3bTotal)}`
+                      : 'Table 4(A)(5) · Turnover 0.00'}
+                  </p>
                 </div>
                 <div className="p-4">
                   <p className="text-xs text-slate-500">Flagged Variances</p>
@@ -954,6 +987,7 @@ export default function App() {
 
             {/* GSTR-9 Annual Return & Table 8A Reco Section */}
             <Gstr9Summary
+              months={result.months}
               gstr9System={result.gstr9System}
               table8aRegister={result.table8aRegister}
               gstr9RecoLines={result.gstr9RecoLines}
@@ -962,6 +996,7 @@ export default function App() {
               drc03Checklist={result.drc03Checklist}
               generatedSheets={result.generatedSheets}
               gstr9SheetName={result.gstr9SheetName}
+              reversalSheetName={result.reversalSheetName}
             />
           </>
         ) : (

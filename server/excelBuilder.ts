@@ -337,6 +337,7 @@ const TRANSACTION_SHEET_NAME = 'Transaction Mismatch Report';
 const WORKING_SHEET_NAME = 'GSTR-9 Working (Tables 4-14)';
 const OUTWARD_SHEET_NAME = 'Outward Sales Reco';
 const ITC_RCM_SHEET_NAME = 'ITC & RCM Reco';
+const REVERSAL_SHEET_NAME = 'ITC Reversal & Net 3B ITC';
 const VENDOR_SHEET_NAME = 'Vendor-Wise ITC & 8A Reco';
 const DRC03_SHEET_NAME = 'DRC-03 & Filing Checklist';
 
@@ -422,7 +423,7 @@ function isRangeEmptyBelowRow90(sheet: ExcelJS.Worksheet): boolean {
   return true;
 }
 
-function appendDifferenceAndGrandTotalBlock(sheet: ExcelJS.Worksheet): void {
+function appendDifferenceAndGrandTotalBlock(sheet: ExcelJS.Worksheet, months: MonthlyGstRecord[]): void {
   if (!isRangeEmptyBelowRow90(sheet)) {
     return;
   }
@@ -438,11 +439,24 @@ function appendDifferenceAndGrandTotalBlock(sheet: ExcelJS.Worksheet): void {
   });
 
   const sumVal = (col: string, row: number) => readNumericCell(sheet.getCell(`${col}${row}`));
+  const revSum = months.reduce(
+    (acc, m) => {
+      acc.igst = round2(acc.igst + (m.itcReversed4b1?.igst ?? 0) + (m.itcReversed4b2?.igst ?? 0));
+      acc.cgst = round2(acc.cgst + (m.itcReversed4b1?.cgst ?? 0) + (m.itcReversed4b2?.cgst ?? 0));
+      acc.sgst = round2(acc.sgst + (m.itcReversed4b1?.sgst ?? 0) + (m.itcReversed4b2?.sgst ?? 0));
+      return acc;
+    },
+    { igst: 0, cgst: 0, sgst: 0 },
+  );
+  const net3bIgst = round2(sumVal('D', 54) - revSum.igst);
+  const net3bCgst = round2(sumVal('E', 54) - revSum.cgst);
+  const net3bSgst = round2(sumVal('F', 54) - revSum.sgst);
 
   const rows: Array<{
     label: string;
     isDiff?: boolean;
-    cols: Record<'C' | 'D' | 'E' | 'F', { formula: string; result: number }>;
+    bg?: string;
+    cols: Record<'C' | 'D' | 'E' | 'F', { formula: string; result: number; isLiteral?: boolean }>;
   }> = [
     {
       label: 'Grand Total: Sales As per GSTR-3B (3.1a)',
@@ -529,6 +543,26 @@ function appendDifferenceAndGrandTotalBlock(sheet: ExcelJS.Worksheet): void {
       },
     },
     {
+      label: 'Less: GSTR-3B ITC Reversed 4(B) (Rules 38,42,43 & 17(5) + Others)',
+      bg: 'FFFFF1F2',
+      cols: {
+        C: { formula: '0', result: 0, isLiteral: true },
+        D: { formula: '0', result: revSum.igst, isLiteral: true },
+        E: { formula: '0', result: revSum.cgst, isLiteral: true },
+        F: { formula: '0', result: revSum.sgst, isLiteral: true },
+      },
+    },
+    {
+      label: 'Net-Off GSTR-3B ITC Available (4A5 minus 4B)',
+      bg: 'FFECFDF5',
+      cols: {
+        C: { formula: 'C102-C103', result: round2(sumVal('C', 54)) },
+        D: { formula: 'D102-D103', result: net3bIgst },
+        E: { formula: 'E102-E103', result: net3bCgst },
+        F: { formula: 'F102-F103', result: net3bSgst },
+      },
+    },
+    {
       label: 'Difference: ITC (GSTR-2B Net minus GSTR-3B 4A5)',
       isDiff: true,
       cols: {
@@ -536,6 +570,16 @@ function appendDifferenceAndGrandTotalBlock(sheet: ExcelJS.Worksheet): void {
         D: { formula: '(D37-K37)-D54', result: round2(sumVal('D', 37) - sumVal('K', 37) - sumVal('D', 54)) },
         E: { formula: '(E37-L37)-E54', result: round2(sumVal('E', 37) - sumVal('L', 37) - sumVal('E', 54)) },
         F: { formula: '(F37-M37)-F54', result: round2(sumVal('F', 37) - sumVal('M', 37) - sumVal('F', 54)) },
+      },
+    },
+    {
+      label: 'Difference: Net ITC (GSTR-2B Net minus Net-Off 3B ITC)',
+      isDiff: true,
+      cols: {
+        C: { formula: '0', result: 0 },
+        D: { formula: '(D37-K37)-D104', result: round2(sumVal('D', 37) - sumVal('K', 37) - net3bIgst) },
+        E: { formula: '(E37-L37)-E104', result: round2(sumVal('E', 37) - sumVal('L', 37) - net3bCgst) },
+        F: { formula: '(F37-M37)-F104', result: round2(sumVal('F', 37) - sumVal('M', 37) - net3bSgst) },
       },
     },
     {
@@ -580,26 +624,26 @@ function appendDifferenceAndGrandTotalBlock(sheet: ExcelJS.Worksheet): void {
 
   rows.forEach((def, idx) => {
     const r = 94 + idx;
-    const bg = def.isDiff ? 'FFFEF3C7' : undefined;
+    const bg = def.bg ?? (def.isDiff ? 'FFFEF3C7' : undefined);
     sheet.getCell(`B${r}`).value = def.label;
-    styleDataCell(sheet.getCell(`B${r}`), false, Boolean(def.isDiff), bg);
+    styleDataCell(sheet.getCell(`B${r}`), false, Boolean(def.isDiff || def.bg), bg);
 
     let total = 0;
     (['C', 'D', 'E', 'F'] as const).forEach((col) => {
       const cell = sheet.getCell(`${col}${r}`);
       const item = def.cols[col];
-      if (item.formula === '0') {
-        cell.value = 0;
+      if (item.isLiteral || item.formula === '0') {
+        cell.value = item.result;
       } else {
         setFormulaWithResult(cell, item.formula, item.result);
       }
       total += item.result;
-      styleDataCell(cell, true, Boolean(def.isDiff), bg);
+      styleDataCell(cell, true, Boolean(def.isDiff || def.bg), bg);
     });
 
     const totCell = sheet.getCell(`G${r}`);
     setFormulaWithResult(totCell, `SUM(C${r}:F${r})`, total);
-    styleDataCell(totCell, true, true, def.isDiff ? 'FFFDE68A' : 'FFF1F5F9');
+    styleDataCell(totCell, true, true, def.isDiff ? 'FFFDE68A' : def.bg ?? 'FFF1F5F9');
   });
 }
 
@@ -655,6 +699,22 @@ function writeVarianceAndGrandTotalsSheet(
     sgst: round2(tallyPurchGrossSum.sgst - tallyPurchDnSum.sgst),
   };
 
+  const rev4b1Sum = sumField((m) => m.itcReversed4b1 ?? null);
+  const rev4b2Sum = sumField((m) => m.itcReversed4b2 ?? null);
+  const revTotalSum: TaxBreakdown = {
+    taxableValue: 0,
+    igst: round2(rev4b1Sum.igst + rev4b2Sum.igst),
+    cgst: round2(rev4b1Sum.cgst + rev4b2Sum.cgst),
+    sgst: round2(rev4b1Sum.sgst + rev4b2Sum.sgst),
+  };
+  const gross3bItcSum = sumField((m) => m.inwardGstr3bItc);
+  const net3bItcSum: TaxBreakdown = {
+    taxableValue: 0,
+    igst: round2(gross3bItcSum.igst - revTotalSum.igst),
+    cgst: round2(gross3bItcSum.cgst - revTotalSum.cgst),
+    sgst: round2(gross3bItcSum.sgst - revTotalSum.sgst),
+  };
+
   const grandSections: Array<{ label: string; val: TaxBreakdown }> = [
     { label: 'Sales As per GSTR-3B (Table 3.1a)', val: sumField((m) => m.salesGstr3b) },
     { label: 'Sales As per GSTR-1 (Outward Liability)', val: sumField((m) => m.salesGstr1) },
@@ -662,7 +722,10 @@ function writeVarianceAndGrandTotalsSheet(
     { label: 'Net Sales As per Tally (Sales - Credit Notes)', val: sumField((m) => m.salesTally) },
     { label: 'GSTR-2B Inward Supply (B2B)', val: sumField((m) => m.inwardGstr2b) },
     { label: 'Credit Note As per 2B Portal (CDNR)', val: sumField((m) => m.creditNote2b) },
-    { label: 'GSTR-3B Inward Supply ITC (Table 4A5)', val: sumField((m) => m.inwardGstr3bItc) },
+    { label: 'GSTR-3B Inward Supply ITC (Table 4A5 Gross)', val: gross3bItcSum },
+    { label: 'Less: GSTR-3B 4(B)(1) Reversal (Rules 38,42,43 & 17(5))', val: rev4b1Sum },
+    { label: 'Less: GSTR-3B 4(B)(2) Reversal (Others)', val: rev4b2Sum },
+    { label: 'Net-Off GSTR-3B ITC Available (4A5 minus 4B)', val: net3bItcSum },
     { label: 'Purchase As per Tally (Gross Purchase Register)', val: tallyPurchGrossSum },
     { label: 'Less: Tally Debit/Credit Note (Purchase Return)', val: tallyPurchDnSum },
     { label: 'Net Purchase As per Tally (Purchase - DN)', val: netPurchTallySum },
@@ -1170,8 +1233,8 @@ function writeItcRcmRecoSheet(
   if (existing) wb.removeWorksheet(existing.id);
 
   const s = wb.addWorksheet(ITC_RCM_SHEET_NAME);
-  s.mergeCells('B2:O2');
-  s.getCell('B2').value = 'ITC & RCM RECONCILIATION (GSTR-2B vs GSTR-3B 4A5 vs TALLY vs RCM) — GSTR-9 TABLE 6 & 8';
+  s.mergeCells('B2:Q2');
+  s.getCell('B2').value = 'ITC & RCM RECONCILIATION (GSTR-2B vs GSTR-3B 4A5 & NET 4B vs TALLY vs RCM) — GSTR-9 TABLE 6, 7 & 8';
   styleHeaderCell(s.getCell('B2'), 'FF0F172A');
   s.getRow(2).height = 28;
 
@@ -1181,31 +1244,35 @@ function writeItcRcmRecoSheet(
     '2B CDNR Tax',
     '2B Net ITC Tax',
     '3B ITC Claimed (4A5)',
-    'Diff ITC (2B Net - 3B)',
+    '3B Reversed 4(B)',
+    '3B Net ITC (4A5-4B)',
+    'Diff Net ITC (2B Net - 3B Net)',
     'Tally Purchase Net Taxable',
     'Tally Purchase Net Tax',
     'Diff Pur. Tax (2B Net - Tally Net)',
     'RCM Declared (3.1d) Tax',
     'RCM Claimed (4A3) Tax',
     'RCM Diff (Decl - Claim)',
-    'GSTR-9 Table 6/8 Impact',
+    'GSTR-9 Table 6/7/8 Impact',
   ];
-  const cols = ['B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'K', 'L', 'M', 'N'];
+  const cols = ['B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'K', 'L', 'M', 'N', 'O', 'P'];
   cols.forEach((col, i) => {
     s.getCell(`${col}4`).value = headers[i];
     styleHeaderCell(s.getCell(`${col}4`), 'FF334155');
   });
 
-  const taxSum = (b: TaxBreakdown | null) => (b ? round2(b.igst + b.cgst + b.sgst) : 0);
+  const taxSum = (b: TaxBreakdown | null | undefined) => (b ? round2(b.igst + b.cgst + b.sgst) : 0);
   let r = 5;
-  const sums = new Array<number>(11).fill(0);
+  const sums = new Array<number>(13).fill(0);
 
   for (const m of months) {
     const b2bTax = taxSum(m.inwardGstr2b);
     const cdnrTax = taxSum(m.creditNote2b);
     const net2bTax = round2(b2bTax - cdnrTax);
     const itc3bTax = taxSum(m.inwardGstr3bItc);
-    const itcDiff = round2(net2bTax - itc3bTax);
+    const rev4bTax = round2(taxSum(m.itcReversed4b1) + taxSum(m.itcReversed4b2));
+    const net3bTax = round2(itc3bTax - rev4bTax);
+    const itcDiff = round2(net2bTax - net3bTax);
     const purTaxb = round2((m.purchaseTally?.taxableValue ?? 0) - (m.creditNoteTally?.taxableValue ?? 0));
     const purTax = round2(taxSum(m.purchaseTally) - taxSum(m.creditNoteTally));
     const purDiff = round2(net2bTax - purTax);
@@ -1216,11 +1283,15 @@ function writeItcRcmRecoSheet(
     const isWarn = itcDiff < -10 || Math.abs(rcmDiff) > 10;
     const note = isWarn
       ? itcDiff < -10
-        ? 'Excess ITC claimed vs 2B Net (DRC-03 check)'
+        ? 'Excess Net 3B ITC vs 2B Net (DRC-03 check)'
         : 'RCM Declared vs Claimed mismatch'
       : itcDiff > 10
-        ? 'Unclaimed 2B ITC (check Table 8C/8E)'
-        : 'ITC & RCM aligned';
+        ? rev4bTax > 0
+          ? 'Unclaimed 2B / Rule 38,42,43 & 17(5) Reversal in Table 7'
+          : 'Unclaimed 2B ITC (check Table 8C/8E)'
+        : rev4bTax > 0
+          ? 'Aligned · Reversal in Table 7'
+          : 'ITC & RCM aligned';
     const bg = isWarn ? 'FFFFF1F2' : itcDiff > 10 ? 'FFFFFBEB' : undefined;
 
     s.getCell(`B${r}`).value = m.monthLabel;
@@ -1233,24 +1304,28 @@ function writeItcRcmRecoSheet(
     styleDataCell(s.getCell(`E${r}`), true, true, bg);
     s.getCell(`F${r}`).value = itc3bTax;
     styleDataCell(s.getCell(`F${r}`), true, false, bg);
-    setFormulaWithResult(s.getCell(`G${r}`), `E${r}-F${r}`, itcDiff);
-    styleDataCell(s.getCell(`G${r}`), true, itcDiff !== 0, bg);
-    s.getCell(`H${r}`).value = purTaxb;
-    styleDataCell(s.getCell(`H${r}`), true, false, bg);
-    s.getCell(`I${r}`).value = purTax;
-    styleDataCell(s.getCell(`I${r}`), true, false, bg);
-    setFormulaWithResult(s.getCell(`J${r}`), `E${r}-I${r}`, purDiff);
-    styleDataCell(s.getCell(`J${r}`), true, purDiff !== 0, bg);
-    s.getCell(`K${r}`).value = rcmDecl;
+    s.getCell(`G${r}`).value = rev4bTax;
+    styleDataCell(s.getCell(`G${r}`), true, rev4bTax !== 0, bg);
+    setFormulaWithResult(s.getCell(`H${r}`), `F${r}-G${r}`, net3bTax);
+    styleDataCell(s.getCell(`H${r}`), true, true, bg ?? 'FFECFDF5');
+    setFormulaWithResult(s.getCell(`I${r}`), `E${r}-H${r}`, itcDiff);
+    styleDataCell(s.getCell(`I${r}`), true, itcDiff !== 0, bg);
+    s.getCell(`J${r}`).value = purTaxb;
+    styleDataCell(s.getCell(`J${r}`), true, false, bg);
+    s.getCell(`K${r}`).value = purTax;
     styleDataCell(s.getCell(`K${r}`), true, false, bg);
-    s.getCell(`L${r}`).value = rcmClaim;
-    styleDataCell(s.getCell(`L${r}`), true, false, bg);
-    setFormulaWithResult(s.getCell(`M${r}`), `K${r}-L${r}`, rcmDiff);
-    styleDataCell(s.getCell(`M${r}`), true, rcmDiff !== 0, bg);
-    s.getCell(`N${r}`).value = note;
-    styleDataCell(s.getCell(`N${r}`), false, false, bg);
+    setFormulaWithResult(s.getCell(`L${r}`), `E${r}-K${r}`, purDiff);
+    styleDataCell(s.getCell(`L${r}`), true, purDiff !== 0, bg);
+    s.getCell(`M${r}`).value = rcmDecl;
+    styleDataCell(s.getCell(`M${r}`), true, false, bg);
+    s.getCell(`N${r}`).value = rcmClaim;
+    styleDataCell(s.getCell(`N${r}`), true, false, bg);
+    setFormulaWithResult(s.getCell(`O${r}`), `M${r}-N${r}`, rcmDiff);
+    styleDataCell(s.getCell(`O${r}`), true, rcmDiff !== 0, bg);
+    s.getCell(`P${r}`).value = note;
+    styleDataCell(s.getCell(`P${r}`), false, false, bg);
 
-    [b2bTax, cdnrTax, net2bTax, itc3bTax, itcDiff, purTaxb, purTax, purDiff, rcmDecl, rcmClaim, rcmDiff].forEach(
+    [b2bTax, cdnrTax, net2bTax, itc3bTax, rev4bTax, net3bTax, itcDiff, purTaxb, purTax, purDiff, rcmDecl, rcmClaim, rcmDiff].forEach(
       (v, idx) => {
         sums[idx] = round2(sums[idx] + v);
       },
@@ -1261,17 +1336,17 @@ function writeItcRcmRecoSheet(
   const lastRow = Math.max(5, r - 1);
   s.getCell(`B${r}`).value = 'GRAND TOTAL';
   styleDataCell(s.getCell(`B${r}`), false, true, 'FFE2E8F0');
-  ['C', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'K', 'L', 'M'].forEach((col, idx) => {
+  ['C', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'K', 'L', 'M', 'N', 'O'].forEach((col, idx) => {
     setFormulaWithResult(s.getCell(`${col}${r}`), `SUM(${col}5:${col}${lastRow})`, sums[idx]);
     styleDataCell(s.getCell(`${col}${r}`), true, true, 'FFE2E8F0');
   });
-  s.getCell(`N${r}`).value = 'Annual ITC & RCM Totals';
-  styleDataCell(s.getCell(`N${r}`), false, true, 'FFE2E8F0');
+  s.getCell(`P${r}`).value = 'Annual ITC (Net 4B) & RCM Totals';
+  styleDataCell(s.getCell(`P${r}`), false, true, 'FFE2E8F0');
 
   if (table8aRegister) {
     const r8a = r + 2;
-    s.mergeCells(`B${r8a}:N${r8a}`);
-    s.getCell(`B${r8a}`).value = 'ANNUAL TABLE 8A REGISTER vs GSTR-2B & GSTR-3B TIE-OUT';
+    s.mergeCells(`B${r8a}:P${r8a}`);
+    s.getCell(`B${r8a}`).value = 'ANNUAL TABLE 8A REGISTER vs GSTR-2B & GSTR-3B NET ITC TIE-OUT';
     styleHeaderCell(s.getCell(`B${r8a}`), 'FF1E293B');
 
     const rInfo = r8a + 1;
@@ -1287,22 +1362,195 @@ function writeItcRcmRecoSheet(
     styleDataCell(s.getCell(`E${rInfo}`), true, true, 'FFF1F5F9');
     s.getCell(`F${rInfo}`).value = sums[3];
     styleDataCell(s.getCell(`F${rInfo}`), true);
-    setFormulaWithResult(s.getCell(`G${rInfo}`), `E${rInfo}-F${r}`, round2(net8aTax - sums[3]));
-    styleDataCell(s.getCell(`G${rInfo}`), true, true, 'FFFEF3C7');
-    s.getCell(`H${rInfo}`).value = table8aRegister.ineligible.taxableValue;
-    styleDataCell(s.getCell(`H${rInfo}`), true);
-    s.getCell(`I${rInfo}`).value = ineligTax;
-    styleDataCell(s.getCell(`I${rInfo}`), true);
-    s.getCell(`N${rInfo}`).value = 'Col G shows Table 8D (8A Net minus 3B 4A5); Col I shows Blocked 8A Tax';
-    styleDataCell(s.getCell(`N${rInfo}`), false);
+    s.getCell(`G${rInfo}`).value = sums[4];
+    styleDataCell(s.getCell(`G${rInfo}`), true);
+    s.getCell(`H${rInfo}`).value = sums[5];
+    styleDataCell(s.getCell(`H${rInfo}`), true, true, 'FFECFDF5');
+    setFormulaWithResult(s.getCell(`I${rInfo}`), `E${rInfo}-H${rInfo}`, round2(net8aTax - sums[5]));
+    styleDataCell(s.getCell(`I${rInfo}`), true, true, 'FFFEF3C7');
+    s.getCell(`J${rInfo}`).value = table8aRegister.ineligible.taxableValue;
+    styleDataCell(s.getCell(`J${rInfo}`), true);
+    s.getCell(`K${rInfo}`).value = ineligTax;
+    styleDataCell(s.getCell(`K${rInfo}`), true);
+    s.getCell(`P${rInfo}`).value = 'Col I shows 8A Net minus 3B Net ITC (4A5-4B); Col K shows Blocked 8A Tax';
+    styleDataCell(s.getCell(`P${rInfo}`), false);
   }
 
   cols.forEach((col, idx) => {
-    s.getColumn(col).width = idx === 0 ? 22 : idx === cols.length - 1 ? 38 : 16;
+    s.getColumn(col).width = idx === 0 ? 22 : idx === cols.length - 1 ? 40 : 16;
   });
   s.getColumn('A').width = 4;
 
   return ITC_RCM_SHEET_NAME;
+}
+
+function writeItcReversalSheet(wb: ExcelJS.Workbook, months: MonthlyGstRecord[]): string {
+  const existing = wb.getWorksheet(REVERSAL_SHEET_NAME);
+  if (existing) wb.removeWorksheet(existing.id);
+
+  const s = wb.addWorksheet(REVERSAL_SHEET_NAME);
+  s.mergeCells('B2:K2');
+  s.getCell('B2').value =
+    'ITC REVERSAL SCHEDULE (RULES 38, 42, 43 & SEC 17(5)) & NET-OFF GSTR-3B ITC — FY 2025-26';
+  styleHeaderCell(s.getCell('B2'), 'FF0F172A');
+  s.getRow(2).height = 28;
+
+  // Table 1: Monthly Tax Summary
+  const hdr1 = [
+    'Month',
+    '3B Gross 4(A)(5) Tax',
+    'Less: 4(B)(1) Rules 38,42,43 & 17(5)',
+    'Less: 4(B)(2) Others',
+    'Total Reversed 4(B)',
+    'Net-Off GSTR-3B ITC (4A5 - 4B)',
+    'GSTR-2B Net ITC',
+    'Diff (2B Net - 3B Gross)',
+    'Diff (2B Net - 3B Net)',
+    'GSTR-9 Table 7 & 8D Audit Note',
+  ];
+  const cols1 = ['B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'K'];
+  cols1.forEach((col, idx) => {
+    s.getCell(`${col}4`).value = hdr1[idx];
+    styleHeaderCell(s.getCell(`${col}4`), 'FF334155');
+  });
+
+  const taxSum = (b: TaxBreakdown | null | undefined) => (b ? round2(b.igst + b.cgst + b.sgst) : 0);
+  let r = 5;
+  const sums1 = new Array<number>(8).fill(0);
+
+  for (const m of months) {
+    const gross4a5 = taxSum(m.inwardGstr3bItc);
+    const rev4b1 = taxSum(m.itcReversed4b1);
+    const rev4b2 = taxSum(m.itcReversed4b2);
+    const totalRev = round2(rev4b1 + rev4b2);
+    const net3b = round2(gross4a5 - totalRev);
+    const net2b = round2(taxSum(m.inwardGstr2b) - taxSum(m.creditNote2b));
+    const diffGross = round2(net2b - gross4a5);
+    const diffNet = round2(net2b - net3b);
+
+    const hasRev = totalRev !== 0;
+    const note = hasRev
+      ? `Reversed ₹${rev4b1.toLocaleString('en-IN')} under Rules 38,42,43/Sec 17(5)${rev4b2 ? ` + ₹${rev4b2.toLocaleString('en-IN')} Others` : ''} · Report in GSTR-9 Table 7`
+      : 'No Table 4(B) reversal in GSTR-3B';
+    const rowBg = hasRev ? 'FFECFDF5' : undefined;
+
+    s.getCell(`B${r}`).value = m.monthLabel;
+    styleDataCell(s.getCell(`B${r}`), false, false, rowBg);
+    s.getCell(`C${r}`).value = gross4a5;
+    styleDataCell(s.getCell(`C${r}`), true, false, rowBg);
+    s.getCell(`D${r}`).value = rev4b1;
+    styleDataCell(s.getCell(`D${r}`), true, rev4b1 !== 0, hasRev ? 'FFFFF1F2' : rowBg);
+    s.getCell(`E${r}`).value = rev4b2;
+    styleDataCell(s.getCell(`E${r}`), true, rev4b2 !== 0, rowBg);
+    setFormulaWithResult(s.getCell(`F${r}`), `D${r}+E${r}`, totalRev);
+    styleDataCell(s.getCell(`F${r}`), true, totalRev !== 0, hasRev ? 'FFFFF1F2' : rowBg);
+    setFormulaWithResult(s.getCell(`G${r}`), `C${r}-F${r}`, net3b);
+    styleDataCell(s.getCell(`G${r}`), true, true, 'FFECFDF5');
+    s.getCell(`H${r}`).value = net2b;
+    styleDataCell(s.getCell(`H${r}`), true, false, rowBg);
+    setFormulaWithResult(s.getCell(`I${r}`), `H${r}-C${r}`, diffGross);
+    styleDataCell(s.getCell(`I${r}`), true, diffGross !== 0, rowBg);
+    setFormulaWithResult(s.getCell(`J${r}`), `H${r}-G${r}`, diffNet);
+    styleDataCell(s.getCell(`J${r}`), true, diffNet !== 0, diffNet < -10 ? 'FFFFF1F2' : rowBg);
+    s.getCell(`K${r}`).value = note;
+    styleDataCell(s.getCell(`K${r}`), false, false, rowBg);
+
+    [gross4a5, rev4b1, rev4b2, totalRev, net3b, net2b, diffGross, diffNet].forEach((v, idx) => {
+      sums1[idx] = round2(sums1[idx] + v);
+    });
+    r++;
+  }
+
+  const lastRow1 = Math.max(5, r - 1);
+  s.getCell(`B${r}`).value = 'GRAND TOTAL (FY 2025-26)';
+  styleDataCell(s.getCell(`B${r}`), false, true, 'FFE2E8F0');
+  ['C', 'D', 'E', 'F', 'G', 'H', 'I', 'J'].forEach((col, idx) => {
+    setFormulaWithResult(s.getCell(`${col}${r}`), `SUM(${col}5:${col}${lastRow1})`, sums1[idx]);
+    styleDataCell(s.getCell(`${col}${r}`), true, true, col === 'G' ? 'FFD1FAE5' : 'FFE2E8F0');
+  });
+  s.getCell(`K${r}`).value = 'Annual Total: Gross 4(A)(5) - 4(B) Reversals = Net-Off 3B ITC';
+  styleDataCell(s.getCell(`K${r}`), false, true, 'FFE2E8F0');
+
+  // Table 2: Tax-Head Breakup (IGST / CGST / SGST) matching GSTR-3B Table 4(A)(5), 4(B)(1), 4(B)(2) & 4(C) Net ITC
+  let r2 = r + 3;
+  s.mergeCells(`B${r2}:N${r2}`);
+  s.getCell(`B${r2}`).value =
+    'HEAD-WISE ITC REVERSAL (RULES 38, 42, 43 & SEC 17(5)) & NET-OFF GSTR-3B ITC BREAKUP (IGST / CGST / SGST)';
+  styleHeaderCell(s.getCell(`B${r2}`), 'FF1E293B');
+  r2++;
+
+  const hdr2 = [
+    'Month',
+    '4(A)(5) IGST',
+    '4(A)(5) CGST',
+    '4(A)(5) SGST',
+    '4(B)(1) Rules 38/42/43 & 17(5) IGST',
+    '4(B)(1) Rules 38/42/43 & 17(5) CGST',
+    '4(B)(1) Rules 38/42/43 & 17(5) SGST',
+    '4(B)(2) Others IGST',
+    '4(B)(2) Others CGST',
+    '4(B)(2) Others SGST',
+    'Net-Off 3B ITC IGST',
+    'Net-Off 3B ITC CGST',
+    'Net-Off 3B ITC SGST',
+  ];
+  const cols2 = ['B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'K', 'L', 'M', 'N'];
+  cols2.forEach((col, idx) => {
+    s.getCell(`${col}${r2}`).value = hdr2[idx];
+    styleHeaderCell(s.getCell(`${col}${r2}`), 'FF334155');
+  });
+  r2++;
+
+  const firstRow2 = r2;
+  const sums2 = new Array<number>(12).fill(0);
+  for (const m of months) {
+    const g = m.inwardGstr3bItc ?? { taxableValue: 0, igst: 0, cgst: 0, sgst: 0 };
+    const r1 = m.itcReversed4b1 ?? { taxableValue: 0, igst: 0, cgst: 0, sgst: 0 };
+    const r2v = m.itcReversed4b2 ?? { taxableValue: 0, igst: 0, cgst: 0, sgst: 0 };
+    const netI = round2(g.igst - r1.igst - r2v.igst);
+    const netC = round2(g.cgst - r1.cgst - r2v.cgst);
+    const netS = round2(g.sgst - r1.sgst - r2v.sgst);
+
+    s.getCell(`B${r2}`).value = m.monthLabel;
+    styleDataCell(s.getCell(`B${r2}`), false);
+    const vals = [g.igst, g.cgst, g.sgst, r1.igst, r1.cgst, r1.sgst, r2v.igst, r2v.cgst, r2v.sgst];
+    vals.forEach((v, idx) => {
+      const col = cols2[idx + 1];
+      s.getCell(`${col}${r2}`).value = round2(v);
+      styleDataCell(s.getCell(`${col}${r2}`), true);
+      sums2[idx] = round2(sums2[idx] + v);
+    });
+    setFormulaWithResult(s.getCell(`L${r2}`), `C${r2}-F${r2}-I${r2}`, netI);
+    styleDataCell(s.getCell(`L${r2}`), true, true, 'FFECFDF5');
+    setFormulaWithResult(s.getCell(`M${r2}`), `D${r2}-G${r2}-J${r2}`, netC);
+    styleDataCell(s.getCell(`M${r2}`), true, true, 'FFECFDF5');
+    setFormulaWithResult(s.getCell(`N${r2}`), `E${r2}-H${r2}-K${r2}`, netS);
+    styleDataCell(s.getCell(`N${r2}`), true, true, 'FFECFDF5');
+    sums2[9] = round2(sums2[9] + netI);
+    sums2[10] = round2(sums2[10] + netC);
+    sums2[11] = round2(sums2[11] + netS);
+    r2++;
+  }
+
+  const lastRow2 = Math.max(firstRow2, r2 - 1);
+  s.getCell(`B${r2}`).value = 'GRAND TOTAL (HEAD-WISE)';
+  styleDataCell(s.getCell(`B${r2}`), false, true, 'FFE2E8F0');
+  cols2.slice(1).forEach((col, idx) => {
+    setFormulaWithResult(s.getCell(`${col}${r2}`), `SUM(${col}${firstRow2}:${col}${lastRow2})`, sums2[idx]);
+    styleDataCell(
+      s.getCell(`${col}${r2}`),
+      true,
+      true,
+      col === 'L' || col === 'M' || col === 'N' ? 'FFD1FAE5' : 'FFE2E8F0',
+    );
+  });
+
+  ['B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'K', 'L', 'M', 'N'].forEach((col, idx) => {
+    s.getColumn(col).width = idx === 0 ? 22 : col === 'K' ? 22 : 17;
+  });
+  s.getColumn('A').width = 4;
+
+  return REVERSAL_SHEET_NAME;
 }
 
 function writeVendorRecoSheet(wb: ExcelJS.Workbook, vendors: VendorRecoSummaryItem[]): string {
@@ -1675,6 +1923,7 @@ export async function populateComparisonWorkbook(
   gstr9SheetName?: string;
   varianceSheetName?: string;
   transactionSheetName?: string;
+  reversalSheetName?: string;
   generatedSheets: string[];
   usedUploadedTemplate: boolean;
   warnings: string[];
@@ -1751,7 +2000,7 @@ export async function populateComparisonWorkbook(
   }
 
   refreshComparisonSheetFormulaCaches(sheet);
-  appendDifferenceAndGrandTotalBlock(sheet);
+  appendDifferenceAndGrandTotalBlock(sheet, months);
 
   let gstr9SheetName: string | undefined;
   if (
@@ -1768,6 +2017,7 @@ export async function populateComparisonWorkbook(
   }
   writeOutwardSalesRecoSheet(wb, months);
   writeItcRcmRecoSheet(wb, months, gstr9Payload?.table8aRegister);
+  const reversalSheetName = writeItcReversalSheet(wb, months);
   if (gstr9Payload?.vendorRecoSummary && gstr9Payload.vendorRecoSummary.length > 0) {
     writeVendorRecoSheet(wb, gstr9Payload.vendorRecoSummary);
   }
@@ -1790,6 +2040,7 @@ export async function populateComparisonWorkbook(
     gstr9SheetName,
     varianceSheetName,
     transactionSheetName,
+    reversalSheetName,
     generatedSheets: wb.worksheets.map((ws) => ws.name),
     usedUploadedTemplate,
     warnings,

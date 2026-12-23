@@ -25,6 +25,7 @@ interface BlockDefinition {
   excelCoords: string;
   firstColLabel: string;
   lockTurnoverZero?: boolean;
+  readOnlyComputed?: boolean;
 }
 
 const SALES_BLOCKS: BlockDefinition[] = [
@@ -75,11 +76,36 @@ const INWARD_BLOCKS: BlockDefinition[] = [
   },
   {
     key: 'inwardGstr3bItc',
-    title: 'GSTR-3B Inward Supply ITC',
+    title: 'GSTR-3B Inward Supply ITC (Gross 4A5)',
     sourceRule: 'Turnover 0.00 · Table 4(A)(5) All other ITC',
     excelCoords: 'Rows 42–53 · Cols C–F (Total G)',
     firstColLabel: 'Turnover',
     lockTurnoverZero: true,
+  },
+  {
+    key: 'itcReversed4b1',
+    title: 'Less: GSTR-3B ITC Reversed 4(B)(1) [Rules 38, 42, 43 & Sec 17(5)]',
+    sourceRule: 'Table 4(B)(1) permanent reversals (CGST Rules 38, 42, 43 & Sec 17(5))',
+    excelCoords: 'Sheet: ITC Reversal & Net 3B ITC',
+    firstColLabel: 'Turnover',
+    lockTurnoverZero: true,
+  },
+  {
+    key: 'itcReversed4b2',
+    title: 'Less: GSTR-3B ITC Reversed 4(B)(2) [Others]',
+    sourceRule: 'Table 4(B)(2) other reversals (e.g., Rule 37 / Rule 37A)',
+    excelCoords: 'Sheet: ITC Reversal & Net 3B ITC',
+    firstColLabel: 'Turnover',
+    lockTurnoverZero: true,
+  },
+  {
+    key: 'netItc3b',
+    title: 'Net-Off GSTR-3B ITC Available [4(A)(5) minus 4(B)]',
+    sourceRule: 'Auto-computed Net GSTR-3B ITC after Rules 38/42/43 & Sec 17(5) reversals',
+    excelCoords: 'Sheet: ITC Reversal & Net 3B ITC · Cols G, L–N',
+    firstColLabel: 'Turnover',
+    lockTurnoverZero: true,
+    readOnlyComputed: true,
   },
   {
     key: 'creditNote3bItc',
@@ -251,7 +277,7 @@ export const SummaryTables: React.FC<SummaryTablesProps> = ({
                 </thead>
                 <tbody className="divide-y divide-slate-100 text-[13px]">
                   {months.map((m) => {
-                    const val = m[block.key];
+                    const val = m[block.key] ?? null;
                     const total = val ? sumTotal(val) : null;
                     return (
                       <tr key={`${block.key}-${m.monthKey}`} className="hover:bg-slate-50/70 h-10">
@@ -260,7 +286,7 @@ export const SummaryTables: React.FC<SummaryTablesProps> = ({
                         </td>
                         {(['taxableValue', 'igst', 'cgst', 'sgst'] as const).map((prop) => {
                           const cellNum = val ? val[prop] : null;
-                          const locked = prop === 'taxableValue' && block.lockTurnoverZero;
+                          const locked = block.readOnlyComputed || (prop === 'taxableValue' && block.lockTurnoverZero);
                           return (
                             <td
                               key={prop}

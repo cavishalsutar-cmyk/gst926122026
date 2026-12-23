@@ -757,6 +757,9 @@ export interface Gstr3bExtraction {
   table31d: TaxBreakdown;
   table4a3: TaxBreakdown;
   table4a5: TaxBreakdown;
+  table4b1: TaxBreakdown; // Rule 38, 42 & 43 of CGST Rules and Section 17(5)
+  table4b2: TaxBreakdown; // Others
+  table4c: TaxBreakdown; // Net ITC available (A-B)
   creditNoteItc: TaxBreakdown;
 }
 
@@ -804,6 +807,30 @@ const GSTR3B_SCHEMA = {
       },
       required: ['igst', 'cgst', 'sgst'],
     },
+    table4b1: {
+      type: 'object',
+      properties: {
+        igst: { type: 'number' },
+        cgst: { type: 'number' },
+        sgst: { type: 'number' },
+      },
+    },
+    table4b2: {
+      type: 'object',
+      properties: {
+        igst: { type: 'number' },
+        cgst: { type: 'number' },
+        sgst: { type: 'number' },
+      },
+    },
+    table4c: {
+      type: 'object',
+      properties: {
+        igst: { type: 'number' },
+        cgst: { type: 'number' },
+        sgst: { type: 'number' },
+      },
+    },
     creditNoteItc: {
       type: 'object',
       properties: {
@@ -826,7 +853,10 @@ const GSTR3B_PROMPT = [
   '3. Table 3.1(d): "Inward supplies (liable to reverse charge)" -> taxableValue, igst, cgst, sgst.',
   '4. Table 4(A)(3): "Inward supplies liable to reverse charge (other than 1 & 2 above)" -> igst, cgst, sgst.',
   '5. Table 4(A)(5): "All other ITC" -> igst, cgst, sgst.',
-  '6. creditNoteItc: Only if credit notes ITC are explicitly & separately disclosed in Table 4; otherwise set all fields to 0.',
+  '6. Table 4(B)(1): "As per rules 38,42 & 43 of CGST Rules and section 17(5)" -> igst, cgst, sgst (0 if blank).',
+  '7. Table 4(B)(2): ITC Reversed "Others" (under section B. ITC Reversed, NOT 4(D)(1) reclaimed) -> igst, cgst, sgst.',
+  '8. Table 4(C): "Net ITC available (A-B)" -> igst, cgst, sgst.',
+  '9. creditNoteItc: Only if credit notes ITC are explicitly & separately disclosed in Table 4; otherwise set all fields to 0.',
   'Return exact numeric values (0 if blank or nil or dash). Do not round away decimals.',
 ].join('\n');
 
@@ -850,6 +880,39 @@ function normalizeGstr3bParsed(
     fallbackMonthKey,
   });
 
+  const t4a3: TaxBreakdown = {
+    taxableValue: 0,
+    igst: round2(parsed.table4a3?.igst),
+    cgst: round2(parsed.table4a3?.cgst),
+    sgst: round2(parsed.table4a3?.sgst),
+  };
+  const t4a5: TaxBreakdown = {
+    taxableValue: 0,
+    igst: round2(parsed.table4a5?.igst),
+    cgst: round2(parsed.table4a5?.cgst),
+    sgst: round2(parsed.table4a5?.sgst),
+  };
+  const t4b1: TaxBreakdown = {
+    taxableValue: 0,
+    igst: round2(parsed.table4b1?.igst),
+    cgst: round2(parsed.table4b1?.cgst),
+    sgst: round2(parsed.table4b1?.sgst),
+  };
+  const t4b2: TaxBreakdown = {
+    taxableValue: 0,
+    igst: round2(parsed.table4b2?.igst),
+    cgst: round2(parsed.table4b2?.cgst),
+    sgst: round2(parsed.table4b2?.sgst),
+  };
+  const parsed4c: TaxBreakdown = {
+    taxableValue: 0,
+    igst: round2(parsed.table4c?.igst),
+    cgst: round2(parsed.table4c?.cgst),
+    sgst: round2(parsed.table4c?.sgst),
+  };
+  const computed4c = subtractBreakdowns(addBreakdowns(t4a5, t4a3), addBreakdowns(t4b1, t4b2));
+  const hasParsed4c = parsed4c.igst !== 0 || parsed4c.cgst !== 0 || parsed4c.sgst !== 0;
+
   return {
     monthKey: resolvedMonth,
     periodLabel: getMonthMeta(resolvedMonth).monthLabel,
@@ -865,18 +928,11 @@ function normalizeGstr3bParsed(
       cgst: round2(parsed.table31d?.cgst),
       sgst: round2(parsed.table31d?.sgst),
     },
-    table4a3: {
-      taxableValue: 0,
-      igst: round2(parsed.table4a3?.igst),
-      cgst: round2(parsed.table4a3?.cgst),
-      sgst: round2(parsed.table4a3?.sgst),
-    },
-    table4a5: {
-      taxableValue: 0,
-      igst: round2(parsed.table4a5?.igst),
-      cgst: round2(parsed.table4a5?.cgst),
-      sgst: round2(parsed.table4a5?.sgst),
-    },
+    table4a3: t4a3,
+    table4a5: t4a5,
+    table4b1: t4b1,
+    table4b2: t4b2,
+    table4c: hasParsed4c ? parsed4c : computed4c,
     creditNoteItc: {
       taxableValue: round2(parsed.creditNoteItc?.taxableValue),
       igst: round2(parsed.creditNoteItc?.igst),
@@ -896,6 +952,9 @@ function tryDeterministicGstr3bSpreadsheet(
   let table31d: TaxBreakdown | null = null;
   let table4a3: TaxBreakdown | null = null;
   let table4a5: TaxBreakdown | null = null;
+  let table4b1: TaxBreakdown | null = null;
+  let table4b2: TaxBreakdown | null = null;
+  let table4c: TaxBreakdown | null = null;
 
   for (const sheetName of workbook.SheetNames) {
     const rows = XLSX.utils.sheet_to_json<unknown[]>(workbook.Sheets[sheetName], {
@@ -913,10 +972,14 @@ function tryDeterministicGstr3bSpreadsheet(
     let igstCol = -1;
     let cgstCol = -1;
     let sgstCol = -1;
+    let section4State: 'none' | '4a' | '4b' | '4d' = 'none';
 
     for (let r = 0; r < rows.length; r++) {
       const row = rows[r] || [];
       const lowerRow = row.map((v) => normalizeHeaderCell(v)).join(' ');
+      if (lowerRow.includes('itc available') || lowerRow.includes('4(a)')) section4State = '4a';
+      if (lowerRow.includes('itc reversed') || lowerRow.includes('b. itc reversed')) section4State = '4b';
+      if (lowerRow.includes('other details') || lowerRow.includes('(d) other details')) section4State = '4d';
 
       let rowTaxable = -1;
       let rowIgst = -1;
@@ -986,6 +1049,24 @@ function tryDeterministicGstr3bSpreadsheet(
         table4a3 = extractRowNums(false);
       } else if (compactRow.includes('4(a)(5)') || lowerRow.includes('all other itc')) {
         table4a5 = extractRowNums(false);
+      } else if (
+        !lowerRow.includes('reclaimed') &&
+        section4State !== '4d' &&
+        (compactRow.includes('4(b)(1)') ||
+          lowerRow.includes('rules 38') ||
+          lowerRow.includes('rule 38') ||
+          lowerRow.includes('section 17(5)') ||
+          (section4State === '4b' && /^\(?1\)?\b/.test(lowerRow.trim())))
+      ) {
+        table4b1 = extractRowNums(false);
+      } else if (
+        section4State === '4b' &&
+        !lowerRow.includes('reclaimed') &&
+        (compactRow.includes('4(b)(2)') || /^\(?2\)?\s*others\b/.test(lowerRow.trim()) || lowerRow.includes('(2) others'))
+      ) {
+        table4b2 = extractRowNums(false);
+      } else if (compactRow.includes('4(c)') || lowerRow.includes('net itc available')) {
+        table4c = extractRowNums(false);
       }
     }
   }
@@ -995,13 +1076,21 @@ function tryDeterministicGstr3bSpreadsheet(
   }
 
   const resolvedMonth = detectedMonth || extractMonthFromFileName(fileName) || fallbackMonthKey || '2025-04';
+  const final4a3 = table4a3 ?? emptyBreakdown();
+  const final4a5 = table4a5 ?? emptyBreakdown();
+  const final4b1 = table4b1 ?? emptyBreakdown();
+  const final4b2 = table4b2 ?? emptyBreakdown();
+  const final4c = table4c ?? subtractBreakdowns(addBreakdowns(final4a5, final4a3), addBreakdowns(final4b1, final4b2));
   return {
     monthKey: resolvedMonth,
     periodLabel: getMonthMeta(resolvedMonth).monthLabel,
     table31a: table31a ?? emptyBreakdown(),
     table31d: table31d ?? emptyBreakdown(),
-    table4a3: table4a3 ?? emptyBreakdown(),
-    table4a5: table4a5 ?? emptyBreakdown(),
+    table4a3: final4a3,
+    table4a5: final4a5,
+    table4b1: final4b1,
+    table4b2: final4b2,
+    table4c: final4c,
     creditNoteItc: emptyBreakdown(),
   };
 }
@@ -1017,9 +1106,21 @@ function tryDeterministicGstr3bPdf(
   let table31d: TaxBreakdown | null = null;
   let table4a3: TaxBreakdown | null = null;
   let table4a5: TaxBreakdown | null = null;
-  const gstr3bStop = /^(?:3\.\d|4\s*\(?[a-d]\)?|5\s*\.\d|\([a-e]\)|\(\d\))/i;
+  let table4b1: TaxBreakdown | null = null;
+  let table4b2: TaxBreakdown | null = null;
+  let table4c: TaxBreakdown | null = null;
+  let section4State: 'none' | '4a' | '4b' | '4d' = 'none';
+  const gstr3bStop = /^(?:3\.\d|4\s*\(?[a-d]\)?|5\s*\.\d|\([a-e]\)|\(\d\)|[b-d]\.\s)/i;
 
   for (let i = 0; i < lines.length; i++) {
+    const rawLower = lines[i].toLowerCase().trim();
+    if (rawLower.includes('itc available') || rawLower.startsWith('(a) itc available')) section4State = '4a';
+    if (rawLower.includes('b. itc reversed') || rawLower === 'itc reversed' || /^4\s*\(?b\)?\s*itc reversed/i.test(rawLower)) {
+      section4State = '4b';
+    }
+    if (rawLower.includes('(d) other details') || rawLower.startsWith('d. other details') || rawLower.includes('net itc available')) {
+      section4State = rawLower.includes('net itc available') ? section4State : '4d';
+    }
     const win4 = collectPdfRowWindow(lines, i, {
       maxLookahead: 3,
       stopPattern: gstr3bStop,
@@ -1103,6 +1204,60 @@ function tryDeterministicGstr3bPdf(
       i = win3.endIdx;
       continue;
     }
+
+    if (
+      !table4b1 &&
+      win3.nums.length >= 3 &&
+      !lower3.includes('reclaimed') &&
+      section4State !== '4d' &&
+      (compact3.includes('4(b)(1)') ||
+        lower3.includes('rules 38') ||
+        lower3.includes('rule 38') ||
+        lower3.includes('section 17(5)') ||
+        (section4State === '4b' && /^\(?1\)?\b/.test(lower3.trim())))
+    ) {
+      table4b1 = {
+        taxableValue: 0,
+        igst: win3.nums[0],
+        cgst: win3.nums[1],
+        sgst: win3.nums[2],
+      };
+      i = win3.endIdx;
+      continue;
+    }
+
+    if (
+      !table4b2 &&
+      win3.nums.length >= 3 &&
+      section4State === '4b' &&
+      !lower3.includes('reclaimed') &&
+      (compact3.includes('4(b)(2)') || /^\(?2\)?\s*others\b/.test(lower3.trim()) || lower3.includes('(2) others'))
+    ) {
+      table4b2 = {
+        taxableValue: 0,
+        igst: win3.nums[0],
+        cgst: win3.nums[1],
+        sgst: win3.nums[2],
+      };
+      i = win3.endIdx;
+      continue;
+    }
+
+    if (
+      !table4c &&
+      win3.nums.length >= 3 &&
+      (compact3.includes('4(c)') || lower3.includes('net itc available'))
+    ) {
+      table4c = {
+        taxableValue: 0,
+        igst: win3.nums[0],
+        cgst: win3.nums[1],
+        sgst: win3.nums[2],
+      };
+      section4State = '4d';
+      i = win3.endIdx;
+      continue;
+    }
   }
 
   if (!table31a && !table31d && !table4a3 && !table4a5) {
@@ -1110,13 +1265,21 @@ function tryDeterministicGstr3bPdf(
   }
 
   const resolvedMonth = extractPdfPeriodMonth(lines, fallbackMonthKey, fileName);
+  const final4a3 = table4a3 ?? emptyBreakdown();
+  const final4a5 = table4a5 ?? emptyBreakdown();
+  const final4b1 = table4b1 ?? emptyBreakdown();
+  const final4b2 = table4b2 ?? emptyBreakdown();
+  const final4c = table4c ?? subtractBreakdowns(addBreakdowns(final4a5, final4a3), addBreakdowns(final4b1, final4b2));
   return {
     monthKey: resolvedMonth,
     periodLabel: getMonthMeta(resolvedMonth).monthLabel,
     table31a: table31a ?? emptyBreakdown(),
     table31d: table31d ?? emptyBreakdown(),
-    table4a3: table4a3 ?? emptyBreakdown(),
-    table4a5: table4a5 ?? emptyBreakdown(),
+    table4a3: final4a3,
+    table4a5: final4a5,
+    table4b1: final4b1,
+    table4b2: final4b2,
+    table4c: final4c,
     creditNoteItc: emptyBreakdown(),
   };
 }
@@ -4660,6 +4823,12 @@ export function buildGstr9RecoLines(
   const annSales1 = sumAnnualField(months, (m) => m.salesGstr1);
   const annSalesTally = sumAnnualField(months, (m) => m.salesTally);
   const annItc3bOther = sumAnnualField(months, (m) => m.inwardGstr3bItc);
+  const annItcRev4b1 = sumAnnualField(months, (m) => m.itcReversed4b1 ?? null);
+  const annItcRev4b2 = sumAnnualField(months, (m) => m.itcReversed4b2 ?? null);
+  const annItcRevTotal: TaxBreakdown = addBreakdowns(annItcRev4b1.sum, annItcRev4b2.sum);
+  const annItc3bNet: TaxBreakdown = subtractBreakdowns(annItc3bOther.sum, annItcRevTotal);
+  const hasReversals =
+    annItcRevTotal.igst !== 0 || annItcRevTotal.cgst !== 0 || annItcRevTotal.sgst !== 0;
   const annItc3bRcm = sumAnnualField(months, (m) => m.rcmClaimed3b);
   const ann3bTotalItc: TaxBreakdown = addBreakdowns(annItc3bOther.sum, annItc3bRcm.sum);
   const ann2bB2b = sumAnnualField(months, (m) => m.inwardGstr2b);
@@ -4816,7 +4985,10 @@ export function buildGstr9RecoLines(
     : gstr9System && (gstr9System.table6aItc3b.igst !== 0 || gstr9System.table6aItc3b.cgst !== 0 || gstr9System.table6aItc3b.sgst !== 0)
       ? { label: 'GSTR-9 Table 6A (3B)', val: gstr9System.table6aItc3b }
       : annItc3bOther.hasData
-        ? { label: 'Annual GSTR-3B 4(A)(5)', val: annItc3bOther.sum }
+        ? {
+            label: hasReversals ? 'Annual GSTR-3B Net ITC (4A5 - 4B)' : 'Annual GSTR-3B 4(A)(5)',
+            val: hasReversals ? annItc3bNet : annItc3bOther.sum,
+          }
         : null;
 
   if (eightASource && sixBSource) {
@@ -4832,6 +5004,23 @@ export function buildGstr9RecoLines(
         false,
         'Table 8D difference is ₹0.00 (8A = ITC Claimed).',
         'If 8A > Claimed: report Table 8C (next-FY claim) or 8E/8F lapsed. If Claimed > 8A: verify ineligible/excess ITC & reverse via DRC-03.',
+      ),
+    );
+  }
+
+  if (hasReversals) {
+    lines.push(
+      buildGstr9RecoLine(
+        'gstr9-t7-4b-rev',
+        'Table 7 (4B)',
+        'ITC Reversed in GSTR-3B Table 4(B) (Rules 38,42,43 & Sec 17(5))',
+        'GSTR-3B 4(B)(1) + 4(B)(2)',
+        annItcRevTotal,
+        'Table 8A Ineligible (Books/Portal)',
+        table8aRegister ? table8aRegister.ineligible : emptyBreakdown(),
+        false,
+        'GSTR-3B reversals match Table 8A ineligible rows.',
+        'Disclose 4(B)(1) [Rules 38/42/43 -> Table 7A-7D; Sec 17(5) -> Table 7E] & 4(B)(2) [Others -> Table 7H] in GSTR-9 Part III Table 7.',
       ),
     );
   }
@@ -5378,6 +5567,11 @@ export function buildGstr9WorkingRows(
   const annRcmDecl = sumAnnualField(months, (m) => m.rcmDeclared3b);
   const annRcmClaim = sumAnnualField(months, (m) => m.rcmClaimed3b);
   const ann3bOtherItc = sumAnnualField(months, (m) => m.inwardGstr3bItc);
+  const ann3bRev4b1 = sumAnnualField(months, (m) => m.itcReversed4b1 ?? null);
+  const ann3bRev4b2 = sumAnnualField(months, (m) => m.itcReversed4b2 ?? null);
+  const total3bReversed = addBreakdowns(ann3bRev4b1.sum, ann3bRev4b2.sum);
+  const has3bReversals = taxTotal(total3bReversed) !== 0;
+  const net3bOtherItc = subtractBreakdowns(ann3bOtherItc.sum, total3bReversed);
   const ann2bB2b = sumAnnualField(months, (m) => m.inwardGstr2b);
   const ann2bCdnr = sumAnnualField(months, (m) => m.creditNote2b);
 
@@ -5407,16 +5601,24 @@ export function buildGstr9WorkingRows(
     sgst: round2(table6aVal.sgst - (table6bVal.sgst + table6cdVal.sgst)),
   };
 
+  const rev7Val = has3bReversals
+    ? total3bReversed
+    : table8aRegister
+      ? table8aRegister.ineligible
+      : emptyBreakdown();
+  const net7jVal = subtractBreakdowns(addBreakdowns(table6bVal, table6cdVal), rev7Val);
+
   const table8aVal = table8aRegister
     ? table8aRegister.netAvailable8a
     : gstr9System && taxTotal(gstr9System.table8aAutoItc) > 0
       ? gstr9System.table8aAutoItc
       : ann2bNet;
+  const table8dCompareVal = has3bReversals ? net3bOtherItc : table6bVal;
   const table8dDiff: TaxBreakdown = {
     taxableValue: 0,
-    igst: round2(table8aVal.igst - table6bVal.igst),
-    cgst: round2(table8aVal.cgst - table6bVal.cgst),
-    sgst: round2(table8aVal.sgst - table6bVal.sgst),
+    igst: round2(table8aVal.igst - table8dCompareVal.igst),
+    cgst: round2(table8aVal.cgst - table8dCompareVal.cgst),
+    sgst: round2(table8aVal.sgst - table8dCompareVal.sgst),
   };
 
   const t10_11Diff: TaxBreakdown = {
@@ -5543,11 +5745,26 @@ export function buildGstr9WorkingRows(
     makeWorking(
       '7E / 7I',
       'Part III',
-      'Ineligible / Blocked ITC under Sec 17(5) & Rules 37/42/43',
-      table8aRegister ? 'Table 8A Ineligible Rows' : 'Manual / 3B 4(B)',
-      table8aRegister ? table8aRegister.ineligible : emptyBreakdown(),
+      'ITC Reversed under Rules 38, 42, 43 & Sec 17(5) + Others (4B)',
+      has3bReversals
+        ? `GSTR-3B 4(B)(1) [₹${taxTotal(ann3bRev4b1.sum).toLocaleString('en-IN')}] + 4(B)(2) [₹${taxTotal(ann3bRev4b2.sum).toLocaleString('en-IN')}]`
+        : table8aRegister
+          ? 'Table 8A Ineligible Rows'
+          : 'Manual / 3B 4(B)',
+      rev7Val,
       0,
-      'Only reverse in Table 7 if ineligible credit was initially availed in GSTR-3B 4(A).',
+      has3bReversals
+        ? 'Allocate 4(B)(1) across Tables 7C/7D (Rules 42/43) & 7E (Sec 17(5)), and 4(B)(2) to Table 7H so 7I matches GSTR-3B 4(B).'
+        : 'Only reverse in Table 7 if ineligible credit was initially availed in GSTR-3B 4(A).',
+    ),
+    makeWorking(
+      '7J (Net ITC)',
+      'Part III',
+      'Net ITC Available for Utilization (Table 6O minus Table 7I / Net 3B ITC)',
+      has3bReversals ? 'GSTR-3B Net ITC (4A5 - 4B + 4A3)' : 'Table 6O - 7I',
+      net7jVal,
+      0,
+      'Net ITC after Rules 38/42/43 & Sec 17(5) reversals; also shown separately in "ITC Reversal (Rule 38,42,43 & 17(5))".',
     ),
     makeWorking(
       '8A',
@@ -5561,8 +5778,10 @@ export function buildGstr9WorkingRows(
     makeWorking(
       '8D',
       'Part III',
-      'Table 8D Difference: 8A minus 8B (Unclaimed / Excess ITC)',
-      '8A Net minus Table 6B',
+      has3bReversals
+        ? 'Table 8D Difference: 8A minus Net 3B ITC (4A5 - 4B)'
+        : 'Table 8D Difference: 8A minus 8B (Unclaimed / Excess ITC)',
+      has3bReversals ? '8A Net minus Net 3B ITC (4A5 - 4B)' : '8A Net minus Table 6B',
       table8dDiff,
       0,
       taxTotal(table8dDiff) >= 0
@@ -5614,6 +5833,9 @@ export function buildDrc03Checklist(
   const annSales1 = sumAnnualField(months, (m) => m.salesGstr1);
   const annSalesTally = sumAnnualField(months, (m) => m.salesTally);
   const ann3bItc = sumAnnualField(months, (m) => m.inwardGstr3bItc);
+  const ann3bRev4b1 = sumAnnualField(months, (m) => m.itcReversed4b1 ?? null);
+  const ann3bRev4b2 = sumAnnualField(months, (m) => m.itcReversed4b2 ?? null);
+  const reversed4bTax = round2(taxTotal(ann3bRev4b1.sum) + taxTotal(ann3bRev4b2.sum));
   const annRcmDecl = sumAnnualField(months, (m) => m.rcmDeclared3b);
   const annRcmClaim = sumAnnualField(months, (m) => m.rcmClaimed3b);
   const ann2bB2b = sumAnnualField(months, (m) => m.inwardGstr2b);
@@ -5644,26 +5866,45 @@ export function buildDrc03Checklist(
     });
   }
 
-  // 2. Excess ITC Availed (GSTR-3B 4A5 vs Table 8A / GSTR-2B Net)
+  // 2. Excess ITC Availed (GSTR-3B Net 4A5-4B vs Table 8A / GSTR-2B Net)
   const portalEligibleTax = table8aRegister
     ? taxTotal(table8aRegister.netAvailable8a)
     : gstr9System && taxTotal(gstr9System.table8aAutoItc) > 0
       ? taxTotal(gstr9System.table8aAutoItc)
       : ann2bNetTax;
   const claimed4a5Tax = ann3bItc.hasData ? taxTotal(ann3bItc.sum) : 0;
+  const claimedNet3bTax = round2(claimed4a5Tax - reversed4bTax);
   if (claimed4a5Tax > 0 && portalEligibleTax > 0) {
-    const excessItc = round2(claimed4a5Tax - portalEligibleTax);
+    const excessItc = round2(claimedNet3bTax - portalEligibleTax);
     checks.push({
       id: 'drc03-excess-itc',
       category: 'ITC / Table 8D Check',
-      checkTitle: 'Excess ITC Claimed Check (GSTR-3B 4A5 vs Net Eligible 8A/2B)',
+      checkTitle:
+        reversed4bTax > 0
+          ? 'Excess ITC Claimed Check (GSTR-3B Net 4A5-4B vs Net Eligible 8A/2B)'
+          : 'Excess ITC Claimed Check (GSTR-3B 4A5 vs Net Eligible 8A/2B)',
       severity: excessItc > 10 ? 'critical' : 'match',
       amountImpact: excessItc,
       statusLabel: excessItc > 10 ? 'Reversal / DRC-03 Check' : 'Within Eligible 8A/2B',
       recommendedAction:
         excessItc > 10
-          ? `Claimed ITC exceeds Eligible 8A/2B by ₹${excessItc.toLocaleString('en-IN')}. Verify supplier filings or reverse ineligible excess via DRC-03.`
-          : `Eligible 8A/2B covers GSTR-3B ITC (buffer: ₹${Math.abs(excessItc).toLocaleString('en-IN')}).`,
+          ? `Net claimed ITC (₹${claimedNet3bTax.toLocaleString('en-IN')}) exceeds Eligible 8A/2B by ₹${excessItc.toLocaleString('en-IN')}. Verify supplier filings or reverse excess via DRC-03.`
+          : `Eligible 8A/2B covers Net GSTR-3B ITC ₹${claimedNet3bTax.toLocaleString('en-IN')} (buffer: ₹${Math.abs(excessItc).toLocaleString('en-IN')}).`,
+    });
+  }
+
+  // 2b. GSTR-3B Table 4(B) ITC Reversals (Rules 38,42,43 & Sec 17(5))
+  if (reversed4bTax !== 0) {
+    const r4b1 = taxTotal(ann3bRev4b1.sum);
+    const r4b2 = taxTotal(ann3bRev4b2.sum);
+    checks.push({
+      id: 'drc03-4b-reversal',
+      category: 'ITC Reversals (Table 7A–7I)',
+      checkTitle: 'GSTR-3B Table 4(B)(1) Rules 38,42,43 & Sec 17(5) + 4(B)(2) Others',
+      severity: 'match',
+      amountImpact: reversed4bTax,
+      statusLabel: `Net 3B ITC: ₹${claimedNet3bTax.toLocaleString('en-IN')}`,
+      recommendedAction: `₹${r4b1.toLocaleString('en-IN')} reversed under 4(B)(1) (Rules 38/42/43 & Sec 17(5)) and ₹${r4b2.toLocaleString('en-IN')} under 4(B)(2). Report in GSTR-9 Table 7A–7H (7I).`,
     });
   }
 
@@ -5781,12 +6022,17 @@ export async function runGstExtractionPipeline(inputs: ExtractionInputs): Promis
         );
       }
       gstr3bMap.set(extracted.monthKey, extracted);
+      const gross4a5Tax = round2(extracted.table4a5.igst + extracted.table4a5.cgst + extracted.table4a5.sgst);
+      const rev4b1Tax = round2(extracted.table4b1.igst + extracted.table4b1.cgst + extracted.table4b1.sgst);
+      const rev4b2Tax = round2(extracted.table4b2.igst + extracted.table4b2.cgst + extracted.table4b2.sgst);
+      const totalRev4bTax = round2(rev4b1Tax + rev4b2Tax);
+      const net4cTax = round2(gross4a5Tax - totalRev4bTax);
       sources.push({
         fileType: 'gstr3b_pdf',
         fileName: file.fileName,
         detectedMonths: [extracted.monthKey],
-        targetSection: 'Sales (Rows 7–18 C–F), ITC (Rows 42–53 C–F), RCM (Rows 77–88 C–F & J–M)',
-        details: `Table 3.1(a) Taxable ₹${extracted.table31a.taxableValue.toLocaleString('en-IN')} · Table 4(A)(5) ITC ₹${round2(extracted.table4a5.igst + extracted.table4a5.cgst + extracted.table4a5.sgst).toLocaleString('en-IN')}`,
+        targetSection: 'Sales (Rows 7–18 C–F), ITC 4(A)(5) (Rows 42–53 C–F), 4(B) Reversal & Net 3B ITC, RCM (Rows 77–88)',
+        details: `Table 3.1(a) Taxable ₹${extracted.table31a.taxableValue.toLocaleString('en-IN')} · 4(A)(5) ITC ₹${gross4a5Tax.toLocaleString('en-IN')}${totalRev4bTax !== 0 ? ` · 4(B) Reversal ₹${totalRev4bTax.toLocaleString('en-IN')} · Net ITC ₹${net4cTax.toLocaleString('en-IN')}` : ''}`,
       });
     }),
     mapWithConcurrency(inputs.gstr1Files, 3, async (file) => {
@@ -6020,6 +6266,10 @@ export async function runGstExtractionPipeline(inputs: ExtractionInputs): Promis
         ? subtractBreakdowns(tSalesGross ?? emptyBreakdown(), tSalesCn ?? emptyBreakdown())
         : null;
 
+    const totalRev3b = g3b ? addBreakdowns(g3b.table4b1, g3b.table4b2) : null;
+    const netItc3b = g3b && totalRev3b ? subtractBreakdowns(g3b.table4a5, totalRev3b) : null;
+    if (netItc3b) netItc3b.taxableValue = 0;
+
     return {
       monthKey,
       monthLabel: meta.monthLabel,
@@ -6031,6 +6281,9 @@ export async function runGstExtractionPipeline(inputs: ExtractionInputs): Promis
       inwardGstr2b: g2b ?? null,
       creditNote2b: g2b || cdnr2b ? cdnr2b ?? emptyBreakdown() : null,
       inwardGstr3bItc: g3b ? g3b.table4a5 : null,
+      itcReversed4b1: g3b ? g3b.table4b1 : null,
+      itcReversed4b2: g3b ? g3b.table4b2 : null,
+      netItc3b,
       creditNote3bItc: g3b ? g3b.creditNoteItc : null,
       purchaseTally: tPurchaseGross ?? (tPurchaseDn ? emptyBreakdown() : null),
       creditNoteTally: tPurchaseDn ?? (tPurchaseGross ? emptyBreakdown() : null),
@@ -6049,11 +6302,17 @@ export async function runGstExtractionPipeline(inputs: ExtractionInputs): Promis
       m.purchaseTally || m.creditNoteTally
         ? subtractBreakdowns(m.purchaseTally ?? emptyBreakdown(), m.creditNoteTally ?? emptyBreakdown())
         : null;
+    const hasMonthRev =
+      Boolean(m.itcReversed4b1 && (m.itcReversed4b1.igst || m.itcReversed4b1.cgst || m.itcReversed4b1.sgst)) ||
+      Boolean(m.itcReversed4b2 && (m.itcReversed4b2.igst || m.itcReversed4b2.cgst || m.itcReversed4b2.sgst));
     const checks = [
       buildVariance(m.monthKey, m.monthLabel, 'Sales (GSTR-1 vs GSTR-3B)', m.salesGstr1, m.salesGstr3b, true),
       buildVariance(m.monthKey, m.monthLabel, 'Sales (GSTR-1 vs Tally)', m.salesGstr1, m.salesTally, true),
       buildVariance(m.monthKey, m.monthLabel, 'Sales (GSTR-3B vs Tally)', m.salesGstr3b, m.salesTally, true),
       buildVariance(m.monthKey, m.monthLabel, 'ITC (GSTR-2B vs GSTR-3B)', net2b, m.inwardGstr3bItc, false),
+      ...(hasMonthRev && m.netItc3b
+        ? [buildVariance(m.monthKey, m.monthLabel, 'ITC Net (GSTR-2B vs 3B Net after 4B)', net2b, m.netItc3b, false)]
+        : []),
       buildVariance(m.monthKey, m.monthLabel, 'Purchase Tax (GSTR-2B vs Tally)', net2b, netTallyPurchase, true),
       buildVariance(m.monthKey, m.monthLabel, 'Purchase Tax (GSTR-3B vs Tally)', m.inwardGstr3bItc, netTallyPurchase, false),
       buildVariance(m.monthKey, m.monthLabel, 'RCM (Declared vs Claimed)', m.rcmDeclared3b, m.rcmClaimed3b, false),

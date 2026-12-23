@@ -17,6 +17,9 @@ export interface MonthlyGstRecord {
   creditNote2b: TaxBreakdown | null;
   inwardGstr3bItc: TaxBreakdown | null;
   creditNote3bItc: TaxBreakdown | null;
+  itcReversed4b1?: TaxBreakdown | null; // Table 4(B)(1): Rules 38, 42, 43 & Section 17(5)
+  itcReversed4b2?: TaxBreakdown | null; // Table 4(B)(2): Others
+  netItc3b?: TaxBreakdown | null; // Net-Off GSTR-3B ITC = Table 4(A)(5) - Table 4(B) reversals
   purchaseTally: TaxBreakdown | null;
   creditNoteTally: TaxBreakdown | null;
   rcmDeclared3b: TaxBreakdown | null;
@@ -213,6 +216,7 @@ export interface ReconciliationResponse {
   drc03Checklist?: Drc03ActionItem[];
   varianceSheetName?: string;
   transactionSheetName?: string;
+  reversalSheetName?: string;
   generatedSheets?: string[];
   workbookBase64?: string;
   downloadId: string;
