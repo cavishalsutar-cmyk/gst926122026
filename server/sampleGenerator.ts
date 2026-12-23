@@ -57,6 +57,10 @@ export function generateSampleGstr3bPdf(): Buffer {
     '(A) ITC Available (whether in full or part)',
     '  (3) Inward supplies liable to RCM     | 0.00          | 11250.00  | 11250.00',
     '  (5) All other ITC                     | 198400.00     | 184500.00 | 184500.00',
+    'B. ITC Reversed',
+    '  (1) As per rules 38,42 & 43 of CGST Rules and section 17(5) | 1200.00 | 950.00 | 950.00',
+    '  (2) Others                            | 0.00          | 0.00      | 0.00',
+    'C. Net ITC available (A-B)              | 197200.00     | 194800.00 | 194800.00',
   ]);
 }
 

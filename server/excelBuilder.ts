@@ -423,6 +423,146 @@ function isRangeEmptyBelowRow90(sheet: ExcelJS.Worksheet): boolean {
   return true;
 }
 
+function findFirstEmptyBlockRow(sheet: ExcelJS.Worksheet, minStartRow: number): number {
+  let lastNonEmpty = minStartRow - 1;
+  const maxCheck = Math.max(sheet.rowCount || 0, minStartRow + 40);
+  const cols = ['B', 'C', 'D', 'E', 'F', 'G', 'I', 'J', 'K', 'L', 'M', 'N', 'P', 'Q', 'R', 'S', 'T', 'U'];
+  for (let r = minStartRow; r <= maxCheck; r++) {
+    for (const col of cols) {
+      const val = sheet.getCell(`${col}${r}`).value;
+      if (val !== null && val !== undefined && String(val).trim() !== '') {
+        lastNonEmpty = r;
+        break;
+      }
+    }
+  }
+  return lastNonEmpty + 2;
+}
+
+function appendItcReversalBlockToComparisonSheet(
+  sheet: ExcelJS.Worksheet,
+  months: MonthlyGstRecord[],
+): void {
+  const startBlock = findFirstEmptyBlockRow(sheet, 92);
+  const titleRow = startBlock;
+  const hdrRow = startBlock + 1;
+  const dataStart = startBlock + 2;
+  const totRow = dataStart + FY_2025_26_MONTHS.length;
+
+  sheet.mergeCells(`B${titleRow}:G${titleRow}`);
+  sheet.getCell(`B${titleRow}`).value = 'ITC Reversed 4(B)(1): Rules 38, 42, 43 & Sec 17(5)';
+  styleHeaderCell(sheet.getCell(`B${titleRow}`), 'FF1E293B');
+
+  sheet.mergeCells(`I${titleRow}:N${titleRow}`);
+  sheet.getCell(`I${titleRow}`).value = 'ITC Reversed 4(B)(2): Others';
+  styleHeaderCell(sheet.getCell(`I${titleRow}`), 'FF1E293B');
+
+  sheet.mergeCells(`P${titleRow}:U${titleRow}`);
+  sheet.getCell(`P${titleRow}`).value = 'Net-Off GSTR-3B ITC Available [4(A)(5) minus 4(B)]';
+  styleHeaderCell(sheet.getCell(`P${titleRow}`), 'FF065F46');
+
+  const setHdr = (cols: string[], labels: string[], bg = 'FF334155') => {
+    cols.forEach((col, i) => {
+      sheet.getCell(`${col}${hdrRow}`).value = labels[i];
+      styleHeaderCell(sheet.getCell(`${col}${hdrRow}`), bg);
+    });
+  };
+  setHdr(['B', 'C', 'D', 'E', 'F', 'G'], ['Month', 'Turnover', 'IGST', 'CGST', 'SGST', 'TOTAL']);
+  setHdr(['I', 'J', 'K', 'L', 'M', 'N'], ['Month', 'Turnover', 'IGST', 'CGST', 'SGST', 'TOTAL']);
+  setHdr(['P', 'Q', 'R', 'S', 'T', 'U'], ['Month', 'Turnover', 'IGST', 'CGST', 'SGST', 'NET TOTAL'], 'FF065F46');
+
+  const byMonthKey = new Map<string, MonthlyGstRecord>();
+  months.forEach((m) => byMonthKey.set(m.monthKey, m));
+
+  const colSums = { d: 0, e: 0, f: 0, k: 0, l: 0, m: 0, r: 0, s: 0, t: 0 };
+
+  FY_2025_26_MONTHS.forEach((meta, idx) => {
+    const r = dataStart + idx;
+    const rec = byMonthKey.get(meta.monthKey);
+    const gross = rec?.inwardGstr3bItc ?? { taxableValue: 0, igst: 0, cgst: 0, sgst: 0 };
+    const r4b1 = rec?.itcReversed4b1 ?? { taxableValue: 0, igst: 0, cgst: 0, sgst: 0 };
+    const r4b2 = rec?.itcReversed4b2 ?? { taxableValue: 0, igst: 0, cgst: 0, sgst: 0 };
+    const netI = round2(gross.igst - r4b1.igst - r4b2.igst);
+    const netC = round2(gross.cgst - r4b1.cgst - r4b2.cgst);
+    const netS = round2(gross.sgst - r4b1.sgst - r4b2.sgst);
+    const netTot = round2(netI + netC + netS);
+    const r4b1Tot = round2(r4b1.igst + r4b1.cgst + r4b1.sgst);
+    const r4b2Tot = round2(r4b2.igst + r4b2.cgst + r4b2.sgst);
+    const grossRow = resolveRowInBlock(sheet, SECTION_ROWS.gstr3bItc, meta.monthKey, meta.fyIndex) ?? 42 + idx;
+
+    // Left: 4(B)(1)
+    sheet.getCell(`B${r}`).value = meta.monthLabel;
+    styleDataCell(sheet.getCell(`B${r}`), false);
+    sheet.getCell(`C${r}`).value = 0;
+    styleDataCell(sheet.getCell(`C${r}`), true);
+    sheet.getCell(`D${r}`).value = round2(r4b1.igst);
+    styleDataCell(sheet.getCell(`D${r}`), true);
+    sheet.getCell(`E${r}`).value = round2(r4b1.cgst);
+    styleDataCell(sheet.getCell(`E${r}`), true);
+    sheet.getCell(`F${r}`).value = round2(r4b1.sgst);
+    styleDataCell(sheet.getCell(`F${r}`), true);
+    setFormulaWithResult(sheet.getCell(`G${r}`), `SUM(C${r}:F${r})`, r4b1Tot);
+    styleDataCell(sheet.getCell(`G${r}`), true, true, 'FFFFF1F2');
+
+    // Middle: 4(B)(2)
+    sheet.getCell(`I${r}`).value = meta.monthLabel;
+    styleDataCell(sheet.getCell(`I${r}`), false);
+    sheet.getCell(`J${r}`).value = 0;
+    styleDataCell(sheet.getCell(`J${r}`), true);
+    sheet.getCell(`K${r}`).value = round2(r4b2.igst);
+    styleDataCell(sheet.getCell(`K${r}`), true);
+    sheet.getCell(`L${r}`).value = round2(r4b2.cgst);
+    styleDataCell(sheet.getCell(`L${r}`), true);
+    sheet.getCell(`M${r}`).value = round2(r4b2.sgst);
+    styleDataCell(sheet.getCell(`M${r}`), true);
+    setFormulaWithResult(sheet.getCell(`N${r}`), `SUM(J${r}:M${r})`, r4b2Tot);
+    styleDataCell(sheet.getCell(`N${r}`), true, true, 'FFF1F5F9');
+
+    // Right: Net-Off GSTR-3B ITC = 4(A)(5) - (4(B)(1) + 4(B)(2))
+    sheet.getCell(`P${r}`).value = meta.monthLabel;
+    styleDataCell(sheet.getCell(`P${r}`), false, false, 'FFECFDF5');
+    sheet.getCell(`Q${r}`).value = 0;
+    styleDataCell(sheet.getCell(`Q${r}`), true, false, 'FFECFDF5');
+    setFormulaWithResult(sheet.getCell(`R${r}`), `D${grossRow}-D${r}-K${r}`, netI);
+    styleDataCell(sheet.getCell(`R${r}`), true, false, 'FFECFDF5');
+    setFormulaWithResult(sheet.getCell(`S${r}`), `E${grossRow}-E${r}-L${r}`, netC);
+    styleDataCell(sheet.getCell(`S${r}`), true, false, 'FFECFDF5');
+    setFormulaWithResult(sheet.getCell(`T${r}`), `F${grossRow}-F${r}-M${r}`, netS);
+    styleDataCell(sheet.getCell(`T${r}`), true, false, 'FFECFDF5');
+    setFormulaWithResult(sheet.getCell(`U${r}`), `SUM(Q${r}:T${r})`, netTot);
+    styleDataCell(sheet.getCell(`U${r}`), true, true, 'FFD1FAE5');
+
+    colSums.d = round2(colSums.d + r4b1.igst);
+    colSums.e = round2(colSums.e + r4b1.cgst);
+    colSums.f = round2(colSums.f + r4b1.sgst);
+    colSums.k = round2(colSums.k + r4b2.igst);
+    colSums.l = round2(colSums.l + r4b2.cgst);
+    colSums.m = round2(colSums.m + r4b2.sgst);
+    colSums.r = round2(colSums.r + netI);
+    colSums.s = round2(colSums.s + netC);
+    colSums.t = round2(colSums.t + netS);
+  });
+
+  const lastData = totRow - 1;
+  const setTotBlock = (
+    labelCol: string,
+    cols: string[],
+    vals: number[],
+    bg: string,
+  ) => {
+    sheet.getCell(`${labelCol}${totRow}`).value = 'TOTAL';
+    styleDataCell(sheet.getCell(`${labelCol}${totRow}`), false, true, bg);
+    cols.forEach((col, i) => {
+      setFormulaWithResult(sheet.getCell(`${col}${totRow}`), `SUM(${col}${dataStart}:${col}${lastData})`, vals[i]);
+      styleDataCell(sheet.getCell(`${col}${totRow}`), true, true, bg);
+    });
+  };
+
+  setTotBlock('B', ['C', 'D', 'E', 'F', 'G'], [0, colSums.d, colSums.e, colSums.f, round2(colSums.d + colSums.e + colSums.f)], 'FFE2E8F0');
+  setTotBlock('I', ['J', 'K', 'L', 'M', 'N'], [0, colSums.k, colSums.l, colSums.m, round2(colSums.k + colSums.l + colSums.m)], 'FFE2E8F0');
+  setTotBlock('P', ['Q', 'R', 'S', 'T', 'U'], [0, colSums.r, colSums.s, colSums.t, round2(colSums.r + colSums.s + colSums.t)], 'FFD1FAE5');
+}
+
 function appendDifferenceAndGrandTotalBlock(sheet: ExcelJS.Worksheet, months: MonthlyGstRecord[]): void {
   if (!isRangeEmptyBelowRow90(sheet)) {
     return;
@@ -2001,6 +2141,9 @@ export async function populateComparisonWorkbook(
 
   refreshComparisonSheetFormulaCaches(sheet);
   appendDifferenceAndGrandTotalBlock(sheet, months);
+  appendItcReversalBlockToComparisonSheet(sheet, months);
+
+  const reversalSheetName = writeItcReversalSheet(wb, months);
 
   let gstr9SheetName: string | undefined;
   if (
@@ -2017,7 +2160,6 @@ export async function populateComparisonWorkbook(
   }
   writeOutwardSalesRecoSheet(wb, months);
   writeItcRcmRecoSheet(wb, months, gstr9Payload?.table8aRegister);
-  const reversalSheetName = writeItcReversalSheet(wb, months);
   if (gstr9Payload?.vendorRecoSummary && gstr9Payload.vendorRecoSummary.length > 0) {
     writeVendorRecoSheet(wb, gstr9Payload.vendorRecoSummary);
   }

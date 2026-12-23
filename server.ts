@@ -359,6 +359,8 @@ export async function startServer(options: StartServerOptions = {}): Promise<{
         downloadId,
         outputFileName,
         sheetName: wbResult.sheetName,
+        reversalSheetName: wbResult.reversalSheetName,
+        generatedSheets: wbResult.generatedSheets,
         warnings: wbResult.warnings,
       });
     } catch (error) {

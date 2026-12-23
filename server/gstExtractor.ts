@@ -646,6 +646,10 @@ function extractTrailingPdfNumbers(line: string, allowBlankDashes = false): numb
       tok = `-${tok.slice(1, -1)}`;
     }
     if (/^-?\d{1,3}(?:,\d{2,3})*(?:\.\d+)?$/.test(tok) || /^-?\d+(?:\.\d+)?$/.test(tok)) {
+      while (dashCount > 0) {
+        nums.unshift(0);
+        dashCount--;
+      }
       nums.unshift(round2(tok));
       continue;
     }
@@ -860,6 +864,45 @@ const GSTR3B_PROMPT = [
   'Return exact numeric values (0 if blank or nil or dash). Do not round away decimals.',
 ].join('\n');
 
+function finalizeGstr3bReversalAndNet(
+  table4a3: TaxBreakdown,
+  table4a5: TaxBreakdown,
+  table4b1: TaxBreakdown,
+  table4b2: TaxBreakdown,
+  parsed4c: TaxBreakdown | null,
+): { table4b1: TaxBreakdown; table4b2: TaxBreakdown; table4c: TaxBreakdown } {
+  const has4b =
+    table4b1.igst !== 0 ||
+    table4b1.cgst !== 0 ||
+    table4b1.sgst !== 0 ||
+    table4b2.igst !== 0 ||
+    table4b2.cgst !== 0 ||
+    table4b2.sgst !== 0;
+  const hasParsed4c = Boolean(
+    parsed4c && (parsed4c.igst !== 0 || parsed4c.cgst !== 0 || parsed4c.sgst !== 0),
+  );
+  const gross4a = addBreakdowns(table4a5, table4a3);
+
+  let final4b1 = table4b1;
+  if (!has4b && hasParsed4c && parsed4c) {
+    const inferred = subtractBreakdowns(gross4a, parsed4c);
+    if (inferred.igst > 0.01 || inferred.cgst > 0.01 || inferred.sgst > 0.01) {
+      final4b1 = {
+        taxableValue: 0,
+        igst: Math.max(0, inferred.igst),
+        cgst: Math.max(0, inferred.cgst),
+        sgst: Math.max(0, inferred.sgst),
+      };
+    }
+  }
+
+  const final4c =
+    hasParsed4c && parsed4c
+      ? parsed4c
+      : subtractBreakdowns(gross4a, addBreakdowns(final4b1, table4b2));
+  return { table4b1: final4b1, table4b2, table4c: final4c };
+}
+
 function normalizeGstr3bParsed(
   parsed: Record<string, any>,
   fallbackMonthKey?: string,
@@ -910,8 +953,7 @@ function normalizeGstr3bParsed(
     cgst: round2(parsed.table4c?.cgst),
     sgst: round2(parsed.table4c?.sgst),
   };
-  const computed4c = subtractBreakdowns(addBreakdowns(t4a5, t4a3), addBreakdowns(t4b1, t4b2));
-  const hasParsed4c = parsed4c.igst !== 0 || parsed4c.cgst !== 0 || parsed4c.sgst !== 0;
+  const finalized = finalizeGstr3bReversalAndNet(t4a3, t4a5, t4b1, t4b2, parsed4c);
 
   return {
     monthKey: resolvedMonth,
@@ -930,9 +972,9 @@ function normalizeGstr3bParsed(
     },
     table4a3: t4a3,
     table4a5: t4a5,
-    table4b1: t4b1,
-    table4b2: t4b2,
-    table4c: hasParsed4c ? parsed4c : computed4c,
+    table4b1: finalized.table4b1,
+    table4b2: finalized.table4b2,
+    table4c: finalized.table4c,
     creditNoteItc: {
       taxableValue: round2(parsed.creditNoteItc?.taxableValue),
       igst: round2(parsed.creditNoteItc?.igst),
@@ -978,7 +1020,13 @@ function tryDeterministicGstr3bSpreadsheet(
       const row = rows[r] || [];
       const lowerRow = row.map((v) => normalizeHeaderCell(v)).join(' ');
       if (lowerRow.includes('itc available') || lowerRow.includes('4(a)')) section4State = '4a';
-      if (lowerRow.includes('itc reversed') || lowerRow.includes('b. itc reversed')) section4State = '4b';
+      if (
+        (lowerRow.includes('itc reversed') && !lowerRow.includes('reclaimed')) ||
+        lowerRow.includes('b. itc reversed') ||
+        lowerRow.includes('(b) itc reversed')
+      ) {
+        section4State = '4b';
+      }
       if (lowerRow.includes('other details') || lowerRow.includes('(d) other details')) section4State = '4d';
 
       let rowTaxable = -1;
@@ -1055,7 +1103,10 @@ function tryDeterministicGstr3bSpreadsheet(
         (compactRow.includes('4(b)(1)') ||
           lowerRow.includes('rules 38') ||
           lowerRow.includes('rule 38') ||
+          lowerRow.includes('rule 42') ||
+          lowerRow.includes('42 & 43') ||
           lowerRow.includes('section 17(5)') ||
+          lowerRow.includes('sec 17(5)') ||
           (section4State === '4b' && /^\(?1\)?\b/.test(lowerRow.trim())))
       ) {
         table4b1 = extractRowNums(false);
@@ -1078,9 +1129,13 @@ function tryDeterministicGstr3bSpreadsheet(
   const resolvedMonth = detectedMonth || extractMonthFromFileName(fileName) || fallbackMonthKey || '2025-04';
   const final4a3 = table4a3 ?? emptyBreakdown();
   const final4a5 = table4a5 ?? emptyBreakdown();
-  const final4b1 = table4b1 ?? emptyBreakdown();
-  const final4b2 = table4b2 ?? emptyBreakdown();
-  const final4c = table4c ?? subtractBreakdowns(addBreakdowns(final4a5, final4a3), addBreakdowns(final4b1, final4b2));
+  const finalized = finalizeGstr3bReversalAndNet(
+    final4a3,
+    final4a5,
+    table4b1 ?? emptyBreakdown(),
+    table4b2 ?? emptyBreakdown(),
+    table4c,
+  );
   return {
     monthKey: resolvedMonth,
     periodLabel: getMonthMeta(resolvedMonth).monthLabel,
@@ -1088,9 +1143,9 @@ function tryDeterministicGstr3bSpreadsheet(
     table31d: table31d ?? emptyBreakdown(),
     table4a3: final4a3,
     table4a5: final4a5,
-    table4b1: final4b1,
-    table4b2: final4b2,
-    table4c: final4c,
+    table4b1: finalized.table4b1,
+    table4b2: finalized.table4b2,
+    table4c: finalized.table4c,
     creditNoteItc: emptyBreakdown(),
   };
 }
@@ -1110,12 +1165,17 @@ function tryDeterministicGstr3bPdf(
   let table4b2: TaxBreakdown | null = null;
   let table4c: TaxBreakdown | null = null;
   let section4State: 'none' | '4a' | '4b' | '4d' = 'none';
-  const gstr3bStop = /^(?:3\.\d|4\s*\(?[a-d]\)?|5\s*\.\d|\([a-e]\)|\(\d\)|[b-d]\.\s)/i;
+  const gstr3bStop = /^(?:3\.\d|4\s*\(?[a-d]\)?|5\s*\.\d|\([a-e]\)|\(\d+\)\s*[a-z]|[b-d]\.\s)/i;
 
   for (let i = 0; i < lines.length; i++) {
     const rawLower = lines[i].toLowerCase().trim();
     if (rawLower.includes('itc available') || rawLower.startsWith('(a) itc available')) section4State = '4a';
-    if (rawLower.includes('b. itc reversed') || rawLower === 'itc reversed' || /^4\s*\(?b\)?\s*itc reversed/i.test(rawLower)) {
+    if (
+      (rawLower.includes('itc reversed') && !rawLower.includes('reclaimed')) ||
+      rawLower.includes('b. itc reversed') ||
+      rawLower.includes('(b) itc reversed') ||
+      /^4\s*\(?b\)?\s*itc reversed/i.test(rawLower)
+    ) {
       section4State = '4b';
     }
     if (rawLower.includes('(d) other details') || rawLower.startsWith('d. other details') || rawLower.includes('net itc available')) {
@@ -1166,7 +1226,7 @@ function tryDeterministicGstr3bPdf(
     }
 
     const win3 = collectPdfRowWindow(lines, i, {
-      maxLookahead: 3,
+      maxLookahead: 4,
       stopPattern: gstr3bStop,
       minNumbers: 3,
       allowBlankDashes: true,
@@ -1213,7 +1273,10 @@ function tryDeterministicGstr3bPdf(
       (compact3.includes('4(b)(1)') ||
         lower3.includes('rules 38') ||
         lower3.includes('rule 38') ||
+        lower3.includes('rule 42') ||
+        lower3.includes('42 & 43') ||
         lower3.includes('section 17(5)') ||
+        lower3.includes('sec 17(5)') ||
         (section4State === '4b' && /^\(?1\)?\b/.test(lower3.trim())))
     ) {
       table4b1 = {
@@ -1267,9 +1330,13 @@ function tryDeterministicGstr3bPdf(
   const resolvedMonth = extractPdfPeriodMonth(lines, fallbackMonthKey, fileName);
   const final4a3 = table4a3 ?? emptyBreakdown();
   const final4a5 = table4a5 ?? emptyBreakdown();
-  const final4b1 = table4b1 ?? emptyBreakdown();
-  const final4b2 = table4b2 ?? emptyBreakdown();
-  const final4c = table4c ?? subtractBreakdowns(addBreakdowns(final4a5, final4a3), addBreakdowns(final4b1, final4b2));
+  const finalized = finalizeGstr3bReversalAndNet(
+    final4a3,
+    final4a5,
+    table4b1 ?? emptyBreakdown(),
+    table4b2 ?? emptyBreakdown(),
+    table4c,
+  );
   return {
     monthKey: resolvedMonth,
     periodLabel: getMonthMeta(resolvedMonth).monthLabel,
@@ -1277,9 +1344,9 @@ function tryDeterministicGstr3bPdf(
     table31d: table31d ?? emptyBreakdown(),
     table4a3: final4a3,
     table4a5: final4a5,
-    table4b1: final4b1,
-    table4b2: final4b2,
-    table4c: final4c,
+    table4b1: finalized.table4b1,
+    table4b2: finalized.table4b2,
+    table4c: finalized.table4c,
     creditNoteItc: emptyBreakdown(),
   };
 }

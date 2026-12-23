@@ -1,6 +1,7 @@
 import { AlertCircle, CheckCircle2, Download, FileCheck2, KeyRound, Loader2, Play, RotateCcw, Sparkles, X } from 'lucide-react';
 import React, { useEffect, useMemo, useState } from 'react';
 import { Gstr9Summary } from './components/Gstr9Summary';
+import { ItcReversalReport } from './components/ItcReversalReport';
 import { SummaryTables } from './components/SummaryTables';
 import { TransactionMismatchTable } from './components/TransactionMismatchTable';
 import { UploadSlot } from './components/UploadSlot';
@@ -965,6 +966,22 @@ export default function App() {
                 onUpdateRecord={handleUpdateRecord}
                 onExportEdited={handleExportEdited}
                 isExporting={isExportingEdited}
+              />
+            </section>
+
+            {/* Standalone ITC Reversal (Rules 38, 42, 43 & Sec 17(5)) & Net-Off 3B ITC Section */}
+            <section id="itc-reversal" className="space-y-4">
+              <div>
+                <h2 className="text-lg font-bold text-slate-900">
+                  ITC Reversal (Rules 38, 42, 43 & Sec 17(5)) & Net-Off GSTR-3B ITC
+                </h2>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Separate Net-Off GSTR-3B ITC statement showing Gross 4(A)(5), Reversals under 4(B)(1)/(2), and Net Available ITC.
+                </p>
+              </div>
+              <ItcReversalReport
+                months={result.months}
+                reversalSheetName={result.reversalSheetName}
               />
             </section>
 
