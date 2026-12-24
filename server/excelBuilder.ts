@@ -2367,24 +2367,24 @@ function writeTable8ReconciliationSheet(
         const r8a = rowNumByCode.get('8A')!;
         const r8b = rowNumByCode.get('8B')!;
         const r8c = rowNumByCode.get('8C')!;
-        setFormulaWithResult(cell, `${col}${r8a}-(${col}${r8b}+${col}${r8c})`, val);
+        setFormulaWithResult(cell, `ROUND(${col}${r8a}-(${col}${r8b}+${col}${r8c}),2)`, val);
       } else if (row.tableRow === '8I' && rowNumByCode.has('8G') && rowNumByCode.has('8H') && rowNumByCode.has('8H1')) {
         const r8g = rowNumByCode.get('8G')!;
         const r8h = rowNumByCode.get('8H')!;
         const r8h1 = rowNumByCode.get('8H1')!;
-        setFormulaWithResult(cell, `${col}${r8g}-(${col}${r8h}+${col}${r8h1})`, val);
+        setFormulaWithResult(cell, `ROUND(${col}${r8g}-(${col}${r8h}+${col}${r8h1}),2)`, val);
       } else if (row.tableRow === '8K' && rowNumByCode.has('8E') && rowNumByCode.has('8F') && rowNumByCode.has('8J')) {
         const r8e = rowNumByCode.get('8E')!;
         const r8f = rowNumByCode.get('8F')!;
         const r8j = rowNumByCode.get('8J')!;
-        setFormulaWithResult(cell, `${col}${r8e}+${col}${r8f}+${col}${r8j}`, val);
+        setFormulaWithResult(cell, `ROUND(${col}${r8e}+${col}${r8f}+${col}${r8j},2)`, val);
       } else {
         cell.value = val;
       }
       styleDataCell(cell, true, isBold, bg);
     });
 
-    setFormulaWithResult(s.getCell(`I${r}`), `SUM(E${r}:H${r})`, round2(row.amounts.total));
+    setFormulaWithResult(s.getCell(`I${r}`), `ROUND(SUM(E${r}:H${r}),2)`, round2(row.amounts.total));
     styleDataCell(s.getCell(`I${r}`), true, true, bg ?? 'FFF8FAFC');
     r++;
   });
@@ -2457,7 +2457,7 @@ function writeTable8ReconciliationSheet(
         const ra = bridgeRowMap.get('bridge-8a')!;
         const rb = bridgeRowMap.get('bridge-8b')!;
         const rc = bridgeRowMap.get('bridge-8c')!;
-        setFormulaWithResult(cell, `${col}${ra}-(${col}${rb}+${col}${rc})`, val);
+        setFormulaWithResult(cell, `ROUND(${col}${ra}-(${col}${rb}+${col}${rc}),2)`, val);
       } else if (
         bRow.key === 'bridge-unrec' &&
         bridgeRowMap.has('bridge-8d') &&
@@ -2467,14 +2467,14 @@ function writeTable8ReconciliationSheet(
         const rd = bridgeRowMap.get('bridge-8d')!;
         const r1 = bridgeRowMap.get('bridge-1')!;
         const r5 = bridgeRowMap.get('bridge-5')!;
-        setFormulaWithResult(cell, `${col}${rd}-SUM(${col}${r1}:${col}${r5})`, val);
+        setFormulaWithResult(cell, `ROUND(${col}${rd}-SUM(${col}${r1}:${col}${r5}),2)`, val);
       } else {
         cell.value = val;
       }
       styleDataCell(cell, true, bold, bg);
     });
 
-    setFormulaWithResult(s.getCell(`G${r}`), `SUM(C${r}:F${r})`, round2(bRow.amounts.total));
+    setFormulaWithResult(s.getCell(`G${r}`), `ROUND(SUM(C${r}:F${r}),2)`, round2(bRow.amounts.total));
     styleDataCell(s.getCell(`G${r}`), true, true, bg ?? 'FFF8FAFC');
     s.getCell(`H${r}`).value = bRow.note || '';
     styleDataCell(s.getCell(`H${r}`), false, bRow.rowRole === 'unreconciled', bg);

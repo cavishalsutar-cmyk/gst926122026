@@ -2313,7 +2313,7 @@ function findGstr2bHeaderAndCols(rows: unknown[][]): {
   sgstCol: number;
   periodCol: number;
 } {
-  const maxScan = Math.min(20, rows.length);
+  const maxScan = Math.min(35, rows.length);
 
   const scanRowCols = (row: unknown[]) => {
     let taxable = -1;
@@ -2323,7 +2323,7 @@ function findGstr2bHeaderAndCols(rows: unknown[][]): {
     let period = -1;
     for (let c = 0; c < row.length; c++) {
       const cell = normalizeHeaderCell(row[c]);
-      if (!cell || cell.length > 60) continue;
+      if (!cell || cell.length > 75) continue;
       if (
         taxable === -1 &&
         (cell.includes('taxable') || /^value(?:\s*\(|$)/.test(cell)) &&
@@ -2334,15 +2334,23 @@ function findGstr2bHeaderAndCols(rows: unknown[][]): {
       ) {
         taxable = c;
       }
-      if (igst === -1 && (cell.includes('igst') || cell.includes('integrated')) && !/\brate\b/.test(cell)) {
+      if (
+        igst === -1 &&
+        (cell.includes('igst') || cell.includes('integrated') || /\bi\.?\s*tax\b/.test(cell)) &&
+        !/\brate\b/.test(cell)
+      ) {
         igst = c;
       }
-      if (cgst === -1 && (cell.includes('cgst') || cell.includes('central')) && !/\brate\b/.test(cell)) {
+      if (
+        cgst === -1 &&
+        (cell.includes('cgst') || cell.includes('central') || /\bc\.?\s*tax\b/.test(cell)) &&
+        !/\brate\b/.test(cell)
+      ) {
         cgst = c;
       }
       if (
         sgst === -1 &&
-        (cell.includes('sgst') || cell.includes('utgst') || cell.includes('state/ut') || cell.includes('state tax')) &&
+        (cell.includes('sgst') || cell.includes('utgst') || cell.includes('state/ut') || cell.includes('state tax') || /\bs\.?\s*tax\b/.test(cell)) &&
         !/\brate\b/.test(cell)
       ) {
         sgst = c;
@@ -4597,6 +4605,13 @@ function mergeTable8aRegisters(a: Table8aRegisterSummary, b: Table8aRegisterSumm
   };
 }
 
+function hasUsableTable8a(reg: Table8aRegisterSummary | null | undefined): reg is Table8aRegisterSummary {
+  if (!reg) return false;
+  const netTax = Math.abs(reg.netAvailable8a.igst) + Math.abs(reg.netAvailable8a.cgst) + Math.abs(reg.netAvailable8a.sgst);
+  const ineligTax = Math.abs(reg.ineligible.igst) + Math.abs(reg.ineligible.cgst) + Math.abs(reg.ineligible.sgst);
+  return (reg.rowCount > 0 && (netTax > 0 || ineligTax > 0)) || netTax > 0 || ineligTax > 0;
+}
+
 export interface Table8aExtractionResult extends Table8aRegisterSummary {
   items?: ExtractedInvoiceRow[];
 }
@@ -4639,7 +4654,14 @@ export async function extractTable8aFile(
         rowCount++;
         eligibleRows++;
         i = win.endIdx;
-      } else if (nums.length >= 4 && (lower.includes('b2b') || lower.includes('eligible') || lower.includes('total 8a') || hasGstin)) {
+      } else if (
+        nums.length >= 3 &&
+        (lower.includes('b2b') ||
+          lower.includes('eligible') ||
+          lower.includes('total 8a') ||
+          (/\b8a\b/.test(lower) && lower.includes('gstr-2b')) ||
+          hasGstin)
+      ) {
         const val = pickGstr1RowNumbers(nums, nums.length >= 6);
         eligibleB2b = addBreakdowns(eligibleB2b, val);
         rowCount++;
@@ -4859,7 +4881,7 @@ export async function extractTable8aFile(
         const reasonVal = reasonCol >= 0 ? normalizeHeaderCell(row[reasonCol]) : '';
         const isPosIneligible =
           reasonVal.includes('place of supply') ||
-          reasonVal.includes('pos') ||
+          /\bpos\b/i.test(reasonVal) ||
           eligVal.includes('place of supply') ||
           /\bpos\b/i.test(eligVal);
         const isIneligible =
@@ -5706,7 +5728,7 @@ export function buildGstr9RecoLines(
     );
   }
 
-  if (gstr9System && table8aRegister) {
+  if (gstr9System && hasUsableTable8a(table8aRegister)) {
     lines.push(
       buildGstr9RecoLine(
         'gstr9-t8a-reg',
@@ -5724,9 +5746,15 @@ export function buildGstr9RecoLines(
   }
 
   // Table 8D Comparison: Table 8A vs ITC Claimed (Table 6A/6B or 3B 4A5)
-  const eightASource = table8aRegister
-    ? { label: '8A Register (Net Eligible)', val: table8aRegister.netAvailable8a }
-    : gstr9System
+  const usable8a = hasUsableTable8a(table8aRegister) ? table8aRegister : null;
+  const sys8aNonZero =
+    gstr9System &&
+    (gstr9System.table8aAutoItc.igst !== 0 ||
+      gstr9System.table8aAutoItc.cgst !== 0 ||
+      gstr9System.table8aAutoItc.sgst !== 0);
+  const eightASource = usable8a
+    ? { label: '8A Register (Net Eligible)', val: usable8a.netAvailable8a }
+    : sys8aNonZero && gstr9System
       ? { label: 'GSTR-9 System (Table 8A)', val: gstr9System.table8aAutoItc }
       : ann2bB2b.hasData
         ? { label: 'Annual GSTR-2B (Net)', val: ann2bNet }
@@ -6589,15 +6617,16 @@ export function buildGstr9WorkingRows(
   const table6oVal = addBreakdowns(table6iVal, table6nVal);
 
   // Table 7 (ITC Reversed: 7H1 Other 4(B)(1) + 7H 4(B)(2) + 7E 8A Ineligible if 4B absent)
+  const usable8aReg = hasUsableTable8a(table8aRegister) ? table8aRegister : null;
   const rev7h1Val = ann3bRev4b1.sum;
   const rev7hVal = ann3bRev4b2.sum;
-  const rev7eVal = !has3bReversals && table8aRegister ? table8aRegister.ineligible : emptyBreakdown();
+  const rev7eVal = !has3bReversals && usable8aReg ? usable8aReg.ineligible : emptyBreakdown();
   const rev7iVal = addBreakdowns(addBreakdowns(rev7h1Val, rev7hVal), rev7eVal);
   const net7jVal = subtractBreakdowns(table6oVal, rev7iVal);
 
   // Table 8 (Other ITC: 8A, 8B, 8C, 8D, 8E, 8F, 8K)
-  const table8aVal = table8aRegister
-    ? table8aRegister.netAvailable8a
+  const table8aVal = usable8aReg
+    ? usable8aReg.netAvailable8a
     : gstr9System && taxTotal(gstr9System.table8aAutoItc) > 0
       ? gstr9System.table8aAutoItc
       : ann2bNet;
@@ -6616,7 +6645,7 @@ export function buildGstr9WorkingRows(
     cgst: table8dDiff.cgst > 0 ? table8dDiff.cgst : 0,
     sgst: table8dDiff.sgst > 0 ? table8dDiff.sgst : 0,
   };
-  const table8fVal = table8aRegister ? table8aRegister.ineligible : emptyBreakdown();
+  const table8fVal = usable8aReg ? usable8aReg.ineligible : emptyBreakdown();
   const table8kVal = addBreakdowns(table8eVal, table8fVal);
 
   // Table 9 summary for comparison row
@@ -6755,19 +6784,19 @@ export function buildGstr9WorkingRows(
 
     // Part III: Table 7
     makeWorking('7A–7D', 'Part III', 'Reversals under Rules 37, 37A, 38, 39, 42 & 43 (if split manually)', 'Manual Split (if not under 7H1)', emptyBreakdown(), 0, 'FY 2025-26 Portal auto-populates GSTR-3B 4(B)(1) directly into Table 7(H1) below.'),
-    makeWorking('7E', 'Part III', 'Ineligible ITC as per Section 17(5)', !has3bReversals && table8aRegister ? 'Table 8A Ineligible Rows' : '0.00 (Shown in 7H1)', rev7eVal, 0, 'Use Table 7E if blocked credit was availed in 4(A) and reversed via Sec 17(5).'),
+    makeWorking('7E', 'Part III', 'Ineligible ITC as per Section 17(5)', !has3bReversals && usable8aReg ? 'Table 8A Ineligible Rows' : '0.00 (Shown in 7H1)', rev7eVal, 0, 'Use Table 7E if blocked credit was availed in 4(A) and reversed via Sec 17(5).'),
     makeWorking('7H1', 'Part III', 'OTHER 4(B)(1) — ITC Reversed as per Rules 38, 42, 43 & Sec 17(5)', 'GSTR-3B Table 4(B)(1)', rev7h1Val, 0, 'Auto-filled from GSTR-3B 4(B)(1) matching FY 2025-26 GST Portal Table 7(H1).'),
     makeWorking('7H', 'Part III', 'Other Reversals under Table 4(B)(2) (Rule 37 / Others)', 'GSTR-3B Table 4(B)(2)', rev7hVal, 0, 'Auto-filled from GSTR-3B 4(B)(2) Others.'),
     makeWorking('7I', 'Part III', 'Total ITC Reversed (Sum of 7A to 7H1 above)', 'Sum(7A : 7H1)', rev7iVal, 0, 'Total ITC reversed during the FY; deducted from 6O.'),
     makeWorking('7J', 'Part III', 'Net ITC Available for Utilization (6O - 7I)', 'Formula: 6O - 7I', net7jVal, 0, 'Net Eligible ITC after Rules 38, 42, 43 & Sec 17(5) reversals.'),
 
     // Part III: Table 8
-    makeWorking('8A', 'Part III', 'ITC as per GSTR-2B [Table 3(I) thereof] / Table 8A Register', table8aRegister ? 'Table 8A Register Net' : gstr9System && sys8a > 0 ? 'GSTR-9 System 8A' : 'GSTR-2B Net (B2B - CDNR)', table8aVal, sys8a, 'Non-editable on portal; benchmarked against 8B in Table 8D.'),
+    makeWorking('8A', 'Part III', 'ITC as per GSTR-2B [Table 3(I) thereof] / Table 8A Register', usable8aReg ? 'Table 8A Register Net' : gstr9System && sys8a > 0 ? 'GSTR-9 System 8A' : 'GSTR-2B Net (B2B - CDNR)', table8aVal, sys8a, 'Non-editable on portal; benchmarked against 8B in Table 8D.'),
     makeWorking('8B', 'Part III', 'ITC as per sum total of 6(B) and 6(H) above', 'Table 6B + 6H (GSTR-3B 4A5 + 4D1)', table8bVal, 0, 'Auto-linked to Table 6B + 6H (excludes RCM, Imports, ISD, and prior-FY ITC in 6A1).'),
     makeWorking('8C', 'Part III', 'ITC on inward supplies received in FY availed in next FY', 'Next-FY Claimed ITC (Manual / 8A Buffer)', table8cVal, 0, taxTotal(raw8aMinus8b) > 1 ? `Positive 8A-8B buffer of ₹${taxTotal(raw8aMinus8b).toLocaleString('en-IN')} detected — enter here if availed in Apr–Nov next FY.` : '0.00 unless FY invoices were claimed in next FY GSTR-3B.'),
     makeWorking('8D', 'Part III', 'Difference [8A - (8B + 8C)]', 'Formula: 8A - (8B + 8C)', table8dDiff, 0, taxTotal(table8dDiff) >= 0 ? 'Positive 8D: allocate to 8C (next-FY claim) or 8E (not availed).' : 'Negative 8D (Claimed > 8A): review missing 2B invoices / reverse via DRC-03.'),
     makeWorking('8E', 'Part III', 'ITC available but not availed (lapsed if not in 8C/8F)', 'Auto from positive 8D', table8eVal, 0, 'Reduce by amount declared in 8C once verified against next FY GSTR-3B.'),
-    makeWorking('8F', 'Part III', 'ITC available but ineligible (Sec 17(5) / PoS / Blocked)', table8aRegister ? 'Table 8A Ineligible Rows' : '0.00', table8fVal, 0, 'Auto-filled from Table 8A Register Ineligible rows.'),
+    makeWorking('8F', 'Part III', 'ITC available but ineligible (Sec 17(5) / PoS / Blocked)', usable8aReg ? 'Table 8A Ineligible Rows' : '0.00', table8fVal, 0, 'Auto-filled from Table 8A Register Ineligible rows.'),
     makeWorking('8K', 'Part III', 'Total ITC to be lapsed in current FY (8E + 8F + 8J)', 'Formula: 8E + 8F + 8J', table8kVal, 0, 'Auto-computed lapsed ITC for GSTR-9 Part III closure.'),
 
     // Part IV: Table 9
@@ -6836,8 +6865,9 @@ export function buildDrc03Checklist(
   }
 
   // 2. Excess ITC Availed (GSTR-3B Net 4A5-4B vs Table 8A / GSTR-2B Net)
-  const portalEligibleTax = table8aRegister
-    ? taxTotal(table8aRegister.netAvailable8a)
+  const usable8aDrc = hasUsableTable8a(table8aRegister) ? table8aRegister : null;
+  const portalEligibleTax = usable8aDrc
+    ? taxTotal(usable8aDrc.netAvailable8a)
     : gstr9System && taxTotal(gstr9System.table8aAutoItc) > 0
       ? taxTotal(gstr9System.table8aAutoItc)
       : ann2bNetTax;
@@ -7154,12 +7184,13 @@ export function buildTable8ReconciliationReport(
   }
 
   // Core Table 8 Calculations
+  const usable8a = hasUsableTable8a(table8aRegister) ? table8aRegister : null;
   const t8aSystemSum = gstr9System
     ? gstr9System.table8aAutoItc.igst + gstr9System.table8aAutoItc.cgst + gstr9System.table8aAutoItc.sgst
     : 0;
   const head8A = toHeadAmounts(
-    table8aRegister
-      ? table8aRegister.netAvailable8a
+    usable8a
+      ? usable8a.netAvailable8a
       : gstr9System && t8aSystemSum > 0
         ? gstr9System.table8aAutoItc
         : ann2bNet,
@@ -7168,8 +7199,8 @@ export function buildTable8ReconciliationReport(
   const head8C = toHeadAmounts(nextFySpilloverBd);
   const head8D = subtractHeads(head8A, addHeads(head8B, head8C));
 
-  const rawIneligHead = toHeadAmounts(table8aRegister?.ineligible ?? null);
-  const rawWrongPosHead = toHeadAmounts(table8aRegister?.wrongPosIneligible ?? null);
+  const rawIneligHead = toHeadAmounts(usable8a?.ineligible ?? null);
+  const rawWrongPosHead = toHeadAmounts(usable8a?.wrongPosIneligible ?? null);
   const rawSec175Head: Table8HeadAmounts = {
     igst: round2(Math.max(0, rawIneligHead.igst - rawWrongPosHead.igst)),
     cgst: round2(Math.max(0, rawIneligHead.cgst - rawWrongPosHead.cgst)),
@@ -7241,7 +7272,7 @@ export function buildTable8ReconciliationReport(
     {
       tableRow: '8A',
       description: 'ITC as per GSTR-2B (Table 3 & 5 thereof)',
-      sourceCalculation: table8aRegister
+      sourceCalculation: usable8a
         ? 'Table 8A Document Details Excel (excludes RCM & Imports)'
         : gstr9System && t8aSystemSum > 0
           ? 'GSTR-9 System Auto-Drafted 8A (excludes RCM & Imports)'
@@ -7334,7 +7365,7 @@ export function buildTable8ReconciliationReport(
     ann4B1.igst + ann4B1.cgst + ann4B1.sgst + ann4B2.igst + ann4B2.cgst + ann4B2.sgst,
   );
   const net2bCdnrHead = toHeadAmounts(ann2bCdnr.sum);
-  const reg8aCdnrHead = toHeadAmounts(table8aRegister?.creditNotes ?? null);
+  const reg8aCdnrHead = toHeadAmounts(usable8a?.creditNotes ?? null);
   const cn3bHead = toHeadAmounts(sumAnnualField(months, (m) => m.creditNote3bItc).sum);
 
   const workflowChecks: Table8WorkflowCheckItem[] = [
@@ -7342,7 +7373,7 @@ export function buildTable8ReconciliationReport(
       stepGroup: 'step1_extract',
       category: 'Step 1: Datasets Aligned',
       particulars: 'Table 8A Portal Net vs Monthly GSTR-2B Non-RCM vs Books (Tally ITC)',
-      status: table8aRegister || total2bTax > 0 ? 'ok' : 'info',
+      status: usable8a || total2bTax > 0 ? 'ok' : 'info',
       igst: head8A.igst,
       cgst: head8A.cgst,
       sgst: head8A.sgst,
@@ -7752,7 +7783,10 @@ export async function runGstExtractionPipeline(inputs: ExtractionInputs): Promis
       const extracted = await extractTable8aFile(file.buffer, file.fileName, file.mimeType);
       const { items: rowItems, ...summaryOnly } = extracted;
       if (rowItems) table8aItems.push(...rowItems);
-      table8aRegister = table8aRegister ? mergeTable8aRegisters(table8aRegister, summaryOnly) : summaryOnly;
+      const usable = hasUsableTable8a(summaryOnly);
+      if (usable) {
+        table8aRegister = table8aRegister ? mergeTable8aRegisters(table8aRegister, summaryOnly) : summaryOnly;
+      }
       const netTax = round2(
         extracted.netAvailable8a.igst + extracted.netAvailable8a.cgst + extracted.netAvailable8a.sgst,
       );
@@ -7761,10 +7795,14 @@ export async function runGstExtractionPipeline(inputs: ExtractionInputs): Promis
         fileName: file.fileName,
         detectedMonths: ['FY 2025-26'],
         targetSection: 'GSTR-9 Filing & 8A Reco (Table 8A Register & Table 8D)',
-        details: `${extracted.rowCount} row(s) (${extracted.eligibleRows} eligible, ${extracted.ineligibleRows} ineligible) · Net 8A ITC ₹${netTax.toLocaleString('en-IN')}`,
+        details: usable
+          ? `${extracted.rowCount} row(s) (${extracted.eligibleRows} eligible, ${extracted.ineligibleRows} ineligible) · Net 8A ITC ₹${netTax.toLocaleString('en-IN')}`
+          : `0 invoice rows parsed — automatically fell back to GSTR-9 System 8A / GSTR-2B Net ITC`,
       });
-      if (extracted.rowCount === 0) {
-        warnings.push(`Table 8A Register "${file.fileName}" yielded 0 invoice/note rows.`);
+      if (!usable) {
+        warnings.push(
+          `Table 8A Register "${file.fileName}" yielded 0 ITC rows; Table 8A fell back cleanly to GSTR-9 System 8A / GSTR-2B Net.`,
+        );
       }
     }),
     mapWithConcurrency(inputs.gstr9SystemFiles ?? [], 2, async (file) => {
