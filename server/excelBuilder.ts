@@ -9,6 +9,7 @@ import type {
   HsnSummaryItem,
   MonthlyGstRecord,
   Table8aRegisterSummary,
+  Table8ReconciliationReport,
   TaxBreakdown,
   TaxLiabilityComparisonSummary,
   TransactionMismatchItem,
@@ -334,6 +335,7 @@ export interface Gstr9WorkbookPayload {
   gstr9Table9Rows?: Gstr9Table9Row[];
   gstr9HsnOutward?: HsnSummaryItem[];
   taxLiabilitySummary?: TaxLiabilityComparisonSummary | null;
+  table8Reconciliation?: Table8ReconciliationReport | null;
   drc03Checklist?: Drc03ActionItem[];
 }
 
@@ -341,6 +343,7 @@ const GSTR9_SHEET_NAME = 'GSTR-9 Filing & 8A Reco';
 const VARIANCE_SHEET_NAME = 'Variance & Grand Totals';
 const TRANSACTION_SHEET_NAME = 'Transaction Mismatch Report';
 const WORKING_SHEET_NAME = 'GSTR-9 Working (Tables 4-19)';
+const TABLE8_SHEET_NAME = 'Table 8 Reco & Bridge';
 const OUTWARD_SHEET_NAME = 'Outward Sales Reco';
 const ITC_RCM_SHEET_NAME = 'ITC & RCM Reco';
 const REVERSAL_SHEET_NAME = 'ITC Reversal & Net 3B ITC';
@@ -2303,6 +2306,235 @@ function writeGstr9Sheet(
   return GSTR9_SHEET_NAME;
 }
 
+function writeTable8ReconciliationSheet(
+  wb: ExcelJS.Workbook,
+  report: Table8ReconciliationReport,
+): string {
+  const existing = wb.getWorksheet(TABLE8_SHEET_NAME);
+  if (existing) {
+    wb.removeWorksheet(existing.id);
+  }
+  const s = wb.addWorksheet(TABLE8_SHEET_NAME);
+
+  s.mergeCells('B2:I2');
+  s.getCell('B2').value = `GSTR-9 TABLE 8 RECONCILIATION & WORKING PAPER BRIDGE (AUDIT & NOTICE DEFENSE) — FY ${report.financialYear}${report.gstin ? ` (${report.gstin})` : ''}`;
+  styleHeaderCell(s.getCell('B2'), 'FF0F172A');
+  s.getRow(2).height = 28;
+
+  // SECTION 1: Core Table 8 Reconciliation Formula (GSTR-9)
+  s.mergeCells('B4:I4');
+  s.getCell('B4').value = '1. Core Table 8 Reconciliation Formula (GSTR-9)';
+  styleHeaderCell(s.getCell('B4'), 'FF1E293B');
+
+  const hdr1 = ['Table Row', 'Description', 'Source / Calculation', 'IGST', 'CGST', 'SGST', 'Cess', 'Total'];
+  ['B', 'C', 'D', 'E', 'F', 'G', 'H', 'I'].forEach((col, idx) => {
+    const cell = s.getCell(`${col}5`);
+    cell.value = hdr1[idx];
+    styleHeaderCell(cell, 'FF334155');
+  });
+
+  const rowNumByCode = new Map<string, number>();
+  let r = 6;
+  report.coreFormulaRows.forEach((row) => {
+    rowNumByCode.set(row.tableRow, r);
+    const bg =
+      row.highlight === 'total'
+        ? 'FFFEE2E2'
+        : row.highlight === 'alert'
+          ? 'FFFEF3C7'
+          : row.highlight === 'subtotal'
+            ? 'FFF1F5F9'
+            : undefined;
+    const isBold = Boolean(row.highlight);
+
+    s.getCell(`B${r}`).value = row.tableRow;
+    styleDataCell(s.getCell(`B${r}`), false, true, bg);
+    s.getCell(`C${r}`).value = row.description;
+    styleDataCell(s.getCell(`C${r}`), false, isBold, bg);
+    s.getCell(`D${r}`).value = row.sourceCalculation;
+    styleDataCell(s.getCell(`D${r}`), false, false, bg);
+
+    const heads: Array<{ col: string; key: 'igst' | 'cgst' | 'sgst' | 'cess' }> = [
+      { col: 'E', key: 'igst' },
+      { col: 'F', key: 'cgst' },
+      { col: 'G', key: 'sgst' },
+      { col: 'H', key: 'cess' },
+    ];
+    heads.forEach(({ col, key }) => {
+      const cell = s.getCell(`${col}${r}`);
+      const val = round2(row.amounts[key]);
+      if (row.tableRow === '8D' && rowNumByCode.has('8A') && rowNumByCode.has('8B') && rowNumByCode.has('8C')) {
+        const r8a = rowNumByCode.get('8A')!;
+        const r8b = rowNumByCode.get('8B')!;
+        const r8c = rowNumByCode.get('8C')!;
+        setFormulaWithResult(cell, `${col}${r8a}-(${col}${r8b}+${col}${r8c})`, val);
+      } else if (row.tableRow === '8I' && rowNumByCode.has('8G') && rowNumByCode.has('8H') && rowNumByCode.has('8H1')) {
+        const r8g = rowNumByCode.get('8G')!;
+        const r8h = rowNumByCode.get('8H')!;
+        const r8h1 = rowNumByCode.get('8H1')!;
+        setFormulaWithResult(cell, `${col}${r8g}-(${col}${r8h}+${col}${r8h1})`, val);
+      } else if (row.tableRow === '8K' && rowNumByCode.has('8E') && rowNumByCode.has('8F') && rowNumByCode.has('8J')) {
+        const r8e = rowNumByCode.get('8E')!;
+        const r8f = rowNumByCode.get('8F')!;
+        const r8j = rowNumByCode.get('8J')!;
+        setFormulaWithResult(cell, `${col}${r8e}+${col}${r8f}+${col}${r8j}`, val);
+      } else {
+        cell.value = val;
+      }
+      styleDataCell(cell, true, isBold, bg);
+    });
+
+    setFormulaWithResult(s.getCell(`I${r}`), `SUM(E${r}:H${r})`, round2(row.amounts.total));
+    styleDataCell(s.getCell(`I${r}`), true, true, bg ?? 'FFF8FAFC');
+    r++;
+  });
+
+  // SECTION 2: Working Paper Bridge Format (For Audit & Notice Defense)
+  r += 1;
+  s.mergeCells(`B${r}:H${r}`);
+  s.getCell(`B${r}`).value = '2. Working Paper Bridge Format (For Audit & Notice Defense)';
+  styleHeaderCell(s.getCell(`B${r}`), 'FF1E293B');
+  r++;
+
+  const hdrBridge = ['Reconciliation Particulars', 'IGST', 'CGST', 'SGST', 'Cess', 'Total', 'Audit / Defense Note'];
+  ['B', 'C', 'D', 'E', 'F', 'G', 'H'].forEach((col, idx) => {
+    const cell = s.getCell(`${col}${r}`);
+    cell.value = hdrBridge[idx];
+    styleHeaderCell(cell, 'FF334155');
+  });
+  r++;
+
+  const bridgeRowMap = new Map<string, number>();
+  const colToSec1Col: Record<string, string> = { C: 'E', D: 'F', E: 'G', F: 'H' };
+
+  report.workingPaperBridge.forEach((bRow) => {
+    bridgeRowMap.set(bRow.key, r);
+    if (bRow.rowRole === 'section_header') {
+      s.mergeCells(`B${r}:H${r}`);
+      s.getCell(`B${r}`).value = bRow.particulars;
+      styleDataCell(s.getCell(`B${r}`), false, true, 'FFE2E8F0');
+      r++;
+      return;
+    }
+
+    const bg =
+      bRow.rowRole === 'unreconciled'
+        ? report.isReconciledZero
+          ? 'FFD1FAE5'
+          : 'FFFEE2E2'
+        : bRow.rowRole === 'net_diff'
+          ? 'FFF1F5F9'
+          : bRow.rowRole === 'base'
+            ? 'FFF8FAFC'
+            : undefined;
+    const bold = bRow.rowRole === 'base' || bRow.rowRole === 'net_diff' || bRow.rowRole === 'unreconciled';
+
+    s.getCell(`B${r}`).value = bRow.particulars;
+    styleDataCell(s.getCell(`B${r}`), false, bold, bg);
+
+    const headCols: Array<{ col: string; key: 'igst' | 'cgst' | 'sgst' | 'cess' }> = [
+      { col: 'C', key: 'igst' },
+      { col: 'D', key: 'cgst' },
+      { col: 'E', key: 'sgst' },
+      { col: 'F', key: 'cess' },
+    ];
+    headCols.forEach(({ col, key }) => {
+      const cell = s.getCell(`${col}${r}`);
+      const val = round2(bRow.amounts[key]);
+      const sec1Col = colToSec1Col[col];
+      if (bRow.key === 'bridge-8a' && rowNumByCode.has('8A')) {
+        setFormulaWithResult(cell, `${sec1Col}${rowNumByCode.get('8A')}`, val);
+      } else if (bRow.key === 'bridge-8b' && rowNumByCode.has('8B')) {
+        setFormulaWithResult(cell, `${sec1Col}${rowNumByCode.get('8B')}`, val);
+      } else if (bRow.key === 'bridge-8c' && rowNumByCode.has('8C')) {
+        setFormulaWithResult(cell, `${sec1Col}${rowNumByCode.get('8C')}`, val);
+      } else if (
+        bRow.key === 'bridge-8d' &&
+        bridgeRowMap.has('bridge-8a') &&
+        bridgeRowMap.has('bridge-8b') &&
+        bridgeRowMap.has('bridge-8c')
+      ) {
+        const ra = bridgeRowMap.get('bridge-8a')!;
+        const rb = bridgeRowMap.get('bridge-8b')!;
+        const rc = bridgeRowMap.get('bridge-8c')!;
+        setFormulaWithResult(cell, `${col}${ra}-(${col}${rb}+${col}${rc})`, val);
+      } else if (
+        bRow.key === 'bridge-unrec' &&
+        bridgeRowMap.has('bridge-8d') &&
+        bridgeRowMap.has('bridge-1') &&
+        bridgeRowMap.has('bridge-5')
+      ) {
+        const rd = bridgeRowMap.get('bridge-8d')!;
+        const r1 = bridgeRowMap.get('bridge-1')!;
+        const r5 = bridgeRowMap.get('bridge-5')!;
+        setFormulaWithResult(cell, `${col}${rd}-SUM(${col}${r1}:${col}${r5})`, val);
+      } else {
+        cell.value = val;
+      }
+      styleDataCell(cell, true, bold, bg);
+    });
+
+    setFormulaWithResult(s.getCell(`G${r}`), `SUM(C${r}:F${r})`, round2(bRow.amounts.total));
+    styleDataCell(s.getCell(`G${r}`), true, true, bg ?? 'FFF8FAFC');
+    s.getCell(`H${r}`).value = bRow.note || '';
+    styleDataCell(s.getCell(`H${r}`), false, bRow.rowRole === 'unreconciled', bg);
+    r++;
+  });
+
+  // SECTION 3: Step-by-Step Reconciliation Workflow (8A vs 2B vs 3B & Books)
+  r += 1;
+  s.mergeCells(`B${r}:I${r}`);
+  s.getCell(`B${r}`).value = '3. Step-by-Step Reconciliation Workflow (8A vs GSTR-2B vs Books & GSTR-3B)';
+  styleHeaderCell(s.getCell(`B${r}`), 'FF1E293B');
+  r++;
+
+  const hdrWf = ['Step / Category', 'Particulars', 'Status', 'IGST', 'CGST', 'SGST', 'Total Tax', 'Audit Guidance / Action'];
+  ['B', 'C', 'D', 'E', 'F', 'G', 'H', 'I'].forEach((col, idx) => {
+    const cell = s.getCell(`${col}${r}`);
+    cell.value = hdrWf[idx];
+    styleHeaderCell(cell, 'FF334155');
+  });
+  r++;
+
+  report.workflowChecks.forEach((chk) => {
+    const bg = chk.status === 'ok' ? 'FFECFDF5' : chk.status === 'attention' ? 'FFFEF3C7' : undefined;
+    s.getCell(`B${r}`).value = chk.category;
+    styleDataCell(s.getCell(`B${r}`), false, true, bg);
+    s.getCell(`C${r}`).value = chk.particulars;
+    styleDataCell(s.getCell(`C${r}`), false, false, bg);
+    s.getCell(`D${r}`).value = chk.status.toUpperCase();
+    styleDataCell(s.getCell(`D${r}`), false, true, bg);
+    s.getCell(`E${r}`).value = round2(chk.igst);
+    styleDataCell(s.getCell(`E${r}`), true, false, bg);
+    s.getCell(`F${r}`).value = round2(chk.cgst);
+    styleDataCell(s.getCell(`F${r}`), true, false, bg);
+    s.getCell(`G${r}`).value = round2(chk.sgst);
+    styleDataCell(s.getCell(`G${r}`), true, false, bg);
+    s.getCell(`H${r}`).value = round2(chk.total);
+    styleDataCell(s.getCell(`H${r}`), true, true, bg);
+    s.getCell(`I${r}`).value = chk.auditGuidance;
+    styleDataCell(s.getCell(`I${r}`), false, false, bg);
+    r++;
+  });
+
+  const widths: Record<string, number> = {
+    A: 4,
+    B: 42,
+    C: 38,
+    D: 42,
+    E: 16,
+    F: 16,
+    G: 16,
+    H: 26,
+    I: 48,
+  };
+  Object.entries(widths).forEach(([col, w]) => {
+    s.getColumn(col).width = w;
+  });
+
+  return TABLE8_SHEET_NAME;
+}
+
 export async function populateComparisonWorkbook(
   months: MonthlyGstRecord[],
   templateBuffer?: Buffer,
@@ -2312,6 +2544,7 @@ export async function populateComparisonWorkbook(
   buffer: Buffer;
   sheetName: string;
   gstr9SheetName?: string;
+  table8SheetName?: string;
   varianceSheetName?: string;
   transactionSheetName?: string;
   reversalSheetName?: string;
@@ -2422,6 +2655,9 @@ export async function populateComparisonWorkbook(
   }
 
   const varianceSheetName = writeVarianceAndGrandTotalsSheet(wb, months, gstr9Payload?.variances ?? []);
+  const table8SheetName = gstr9Payload?.table8Reconciliation
+    ? writeTable8ReconciliationSheet(wb, gstr9Payload.table8Reconciliation)
+    : undefined;
   const portalComparisonSheetName = gstr9Payload?.taxLiabilitySummary
     ? writePortalTaxComparisonSheet(wb, gstr9Payload.taxLiabilitySummary)
     : undefined;
@@ -2440,6 +2676,7 @@ export async function populateComparisonWorkbook(
     buffer: Buffer.from(outArrayBuffer),
     sheetName: sheet.name,
     gstr9SheetName,
+    table8SheetName,
     varianceSheetName,
     transactionSheetName,
     reversalSheetName,

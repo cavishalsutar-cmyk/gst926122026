@@ -4,6 +4,7 @@ import { Gstr9Summary } from './components/Gstr9Summary';
 import { ItcReversalReport } from './components/ItcReversalReport';
 import { PortalLiabilityComparison } from './components/PortalLiabilityComparison';
 import { SummaryTables } from './components/SummaryTables';
+import { Table8BridgeReport } from './components/Table8BridgeReport';
 import { TransactionMismatchTable } from './components/TransactionMismatchTable';
 import { UploadSlot } from './components/UploadSlot';
 import { VarianceTable } from './components/VarianceTable';
@@ -485,6 +486,9 @@ export default function App() {
       if (result.taxLiabilitySummary) {
         formData.append('taxLiabilitySummary', JSON.stringify(result.taxLiabilitySummary));
       }
+      if (result.table8Reconciliation) {
+        formData.append('table8Reconciliation', JSON.stringify(result.table8Reconciliation));
+      }
       if (comparisonTemplate[0]) {
         formData.append('comparisonTemplate', comparisonTemplate[0]);
       }
@@ -810,6 +814,7 @@ export default function App() {
                   {result.reversalSheetName ? ` + "${result.reversalSheetName}"` : ''}
                   {result.transactionSheetName ? ` + "${result.transactionSheetName}"` : ''}
                   {result.gstr9SheetName ? ` + "${result.gstr9SheetName}"` : ''}
+                  {result.table8SheetName ? ` + "${result.table8SheetName}"` : ''}
                   {result.portalComparisonSheetName ? ` + "${result.portalComparisonSheetName}"` : ''} · Totals & Differences calculated
                 </p>
               </div>
@@ -1052,6 +1057,23 @@ export default function App() {
               gstr9SheetName={result.gstr9SheetName}
               reversalSheetName={result.reversalSheetName}
             />
+
+            {result.table8Reconciliation && (
+              <section id="table8-bridge" className="space-y-4">
+                <div>
+                  <h2 className="text-lg font-bold text-slate-900">
+                    GSTR-9 Table 8 Reconciliation &amp; Working Paper Bridge
+                  </h2>
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    Dedicated sheet &amp; audit bridge covering Formula 8A–8K, 8A vs 2B spillover/IMS checks, composite-key matching &amp; Sec 17(5) / Rule 42-43 / 6H variance breakup.
+                  </p>
+                </div>
+                <Table8BridgeReport
+                  report={result.table8Reconciliation}
+                  sheetName={result.table8SheetName}
+                />
+              </section>
+            )}
           </>
         ) : (
           <section

@@ -140,6 +140,7 @@ export interface Table8aRegisterSummary {
   eligibleB2b: TaxBreakdown;
   creditNotes: TaxBreakdown;
   ineligible: TaxBreakdown;
+  wrongPosIneligible?: TaxBreakdown;
   netAvailable8a: TaxBreakdown;
   rowCount: number;
   eligibleRows: number;
@@ -290,6 +291,63 @@ export interface TaxLiabilityComparisonSummary {
   totals: TaxLiabilityComparisonMonth;
 }
 
+export interface Table8HeadAmounts {
+  igst: number;
+  cgst: number;
+  sgst: number;
+  cess: number;
+  total: number;
+}
+
+export interface Table8CoreRow {
+  tableRow: string;
+  description: string;
+  sourceCalculation: string;
+  amounts: Table8HeadAmounts;
+  highlight?: 'subtotal' | 'total' | 'alert';
+}
+
+export interface Table8WorkflowCheckItem {
+  stepGroup: 'step1_extract' | 'step2_8a_vs_2b' | 'step3_8a_vs_3b';
+  category: string;
+  particulars: string;
+  status: 'ok' | 'attention' | 'info';
+  igst: number;
+  cgst: number;
+  sgst: number;
+  total: number;
+  auditGuidance: string;
+}
+
+export interface Table8BridgeRow {
+  key: string;
+  particulars: string;
+  amounts: Table8HeadAmounts;
+  rowRole: 'base' | 'less' | 'net_diff' | 'section_header' | 'breakup_add' | 'breakup_less' | 'unreconciled';
+  note?: string;
+}
+
+export interface Table8ReconciliationReport {
+  financialYear: string;
+  gstin?: string;
+  coreFormulaRows: Table8CoreRow[];
+  workflowChecks: Table8WorkflowCheckItem[];
+  workingPaperBridge: Table8BridgeRow[];
+  isReconciledZero: boolean;
+  compositeMatchStats: {
+    matchedInvoices: number;
+    matchedTax: number;
+    onlyInPortalCount: number;
+    onlyInPortalTax: number;
+    onlyInTallyCount: number;
+    onlyInTallyTax: number;
+    priorFyIn2bCount: number;
+    priorFyIn2bTax: number;
+    nextFySpilloverCount: number;
+    nextFySpilloverTax: number;
+  };
+}
+
 export interface ReconciliationResponse {
   targetScope: string;
   usedUploadedTemplate: boolean;
@@ -310,6 +368,8 @@ export interface ReconciliationResponse {
   gstr9HsnInward?: HsnSummaryItem[];
   taxLiabilitySummary?: TaxLiabilityComparisonSummary | null;
   portalComparisonSheetName?: string;
+  table8Reconciliation?: Table8ReconciliationReport | null;
+  table8SheetName?: string;
   drc03Checklist?: Drc03ActionItem[];
   varianceSheetName?: string;
   transactionSheetName?: string;

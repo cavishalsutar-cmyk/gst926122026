@@ -15,6 +15,7 @@ import {
   buildGstr9RecoLines,
   buildGstr9Table9Rows,
   buildGstr9WorkingRows,
+  buildTable8ReconciliationReport,
   buildVendorRecoSummary,
   runGstExtractionPipeline,
 } from './server/gstExtractor.ts';
@@ -37,6 +38,7 @@ import type {
   ParsedSourceInfo,
   ReconciliationResponse,
   Table8aRegisterSummary,
+  Table8ReconciliationReport,
   TaxLiabilityComparisonSummary,
   TransactionMismatchItem,
   VarianceFlag,
@@ -248,6 +250,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<{
           gstr9Table9Rows: extraction.gstr9Table9Rows,
           gstr9HsnOutward: extraction.gstr9HsnOutward,
           taxLiabilitySummary: extraction.taxLiabilitySummary,
+          table8Reconciliation: extraction.table8Reconciliation,
           drc03Checklist: extraction.drc03Checklist,
         },
       );
@@ -277,6 +280,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<{
         usedUploadedTemplate: wbResult.usedUploadedTemplate,
         templateSheetName: wbResult.sheetName,
         gstr9SheetName: wbResult.gstr9SheetName,
+        table8SheetName: wbResult.table8SheetName,
         varianceSheetName: wbResult.varianceSheetName,
         transactionSheetName: wbResult.transactionSheetName,
         reversalSheetName: wbResult.reversalSheetName,
@@ -296,6 +300,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<{
         gstr9HsnOutward: extraction.gstr9HsnOutward,
         gstr9HsnInward: extraction.gstr9HsnInward,
         taxLiabilitySummary: extraction.taxLiabilitySummary,
+        table8Reconciliation: extraction.table8Reconciliation,
         drc03Checklist: extraction.drc03Checklist,
         workbookBase64:
           wbResult.buffer.length <= 2 * 1024 * 1024 ? wbResult.buffer.toString('base64') : undefined,
@@ -348,6 +353,15 @@ export async function startServer(options: StartServerOptions = {}): Promise<{
         gstr9Table9Rows,
         taxLiabilitySummary,
       );
+      const table8Reconciliation =
+        parseOpt<Table8ReconciliationReport | null>(req.body?.table8Reconciliation) ??
+        buildTable8ReconciliationReport(
+          months,
+          gstr9System,
+          table8aRegister,
+          taxLiabilitySummary,
+          transactionMismatches,
+        );
       const drc03Checklist: Drc03ActionItem[] = buildDrc03Checklist(
         months,
         gstr9System,
@@ -375,6 +389,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<{
           gstr9Table9Rows,
           gstr9HsnOutward: rawHsnOutward,
           taxLiabilitySummary,
+          table8Reconciliation,
           drc03Checklist,
         },
       );

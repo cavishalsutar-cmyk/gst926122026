@@ -14,6 +14,11 @@ import type {
   MonthlyGstRecord,
   ParsedSourceInfo,
   Table8aRegisterSummary,
+  Table8BridgeRow,
+  Table8CoreRow,
+  Table8HeadAmounts,
+  Table8ReconciliationReport,
+  Table8WorkflowCheckItem,
   TaxBreakdown,
   TaxLiabilityComparisonMonth,
   TaxLiabilityComparisonSummary,
@@ -4570,10 +4575,15 @@ function mergeTable8aRegisters(a: Table8aRegisterSummary, b: Table8aRegisterSumm
   const eligibleB2b = addBreakdowns(a.eligibleB2b, b.eligibleB2b);
   const creditNotes = addBreakdowns(a.creditNotes, b.creditNotes);
   const ineligible = addBreakdowns(a.ineligible, b.ineligible);
+  const wrongPosIneligible = addBreakdowns(
+    a.wrongPosIneligible ?? emptyBreakdown(),
+    b.wrongPosIneligible ?? emptyBreakdown(),
+  );
   return {
     eligibleB2b,
     creditNotes,
     ineligible,
+    wrongPosIneligible,
     netAvailable8a: {
       taxableValue: round2(eligibleB2b.taxableValue - creditNotes.taxableValue),
       igst: round2(eligibleB2b.igst - creditNotes.igst),
@@ -4766,6 +4776,7 @@ export async function extractTable8aFile(
   let eligibleB2b = emptyBreakdown();
   let creditNotes = emptyBreakdown();
   let ineligible = emptyBreakdown();
+  let wrongPosIneligible = emptyBreakdown();
   let rowCount = 0;
   let eligibleRows = 0;
   let ineligibleRows = 0;
@@ -4799,8 +4810,9 @@ export async function extractTable8aFile(
       const defaultSheetMonth =
         sheetPeriod.monthKey || extractMonthFromFileName(fileName, activeFy) || '2025-04';
 
-      // Detect optional Eligibility / ITC Availability and Note Type columns
+      // Detect optional Eligibility / Reason / ITC Availability and Note Type columns
       let eligibilityCol = -1;
+      let reasonCol = -1;
       let noteTypeCol = -1;
       for (let r = Math.max(0, headerRowIdx - 1); r <= Math.min(rows.length - 1, headerRowIdx + 1); r++) {
         const hdrRow = rows[r] || [];
@@ -4812,6 +4824,9 @@ export async function extractTable8aFile(
             (c.includes('itc avail') || c.includes('eligib') || c === 'status' || c.includes('itc status'))
           ) {
             eligibilityCol = idx;
+          }
+          if (reasonCol === -1 && (c.includes('reason') || c.includes('remark'))) {
+            reasonCol = idx;
           }
           if (
             noteTypeCol === -1 &&
@@ -4841,12 +4856,19 @@ export async function extractTable8aFile(
 
         const entry: TaxBreakdown = { taxableValue: taxable, igst, cgst, sgst };
         const eligVal = eligibilityCol >= 0 ? normalizeHeaderCell(row[eligibilityCol]) : '';
+        const reasonVal = reasonCol >= 0 ? normalizeHeaderCell(row[reasonCol]) : '';
+        const isPosIneligible =
+          reasonVal.includes('place of supply') ||
+          reasonVal.includes('pos') ||
+          eligVal.includes('place of supply') ||
+          /\bpos\b/i.test(eligVal);
         const isIneligible =
           eligVal === 'no' ||
           eligVal === 'n' ||
           eligVal.includes('ineligible') ||
           eligVal.includes('blocked') ||
-          eligVal.includes('not available');
+          eligVal.includes('not available') ||
+          isPosIneligible;
 
         const noteTypeVal = noteTypeCol >= 0 ? normalizeHeaderCell(row[noteTypeCol]) : '';
         const isCreditNoteRow =
@@ -4856,6 +4878,9 @@ export async function extractTable8aFile(
 
         if (isIneligible) {
           ineligible = addBreakdowns(ineligible, entry);
+          if (isPosIneligible) {
+            wrongPosIneligible = addBreakdowns(wrongPosIneligible, entry);
+          }
           ineligibleRows++;
         } else if (isCreditNoteRow) {
           creditNotes = addBreakdowns(creditNotes, entry);
@@ -4915,6 +4940,7 @@ export async function extractTable8aFile(
     eligibleB2b,
     creditNotes,
     ineligible,
+    wrongPosIneligible,
     netAvailable8a: {
       taxableValue: round2(eligibleB2b.taxableValue - creditNotes.taxableValue),
       igst: round2(eligibleB2b.igst - creditNotes.igst),
@@ -6575,7 +6601,7 @@ export function buildGstr9WorkingRows(
     : gstr9System && taxTotal(gstr9System.table8aAutoItc) > 0
       ? gstr9System.table8aAutoItc
       : ann2bNet;
-  const table8bVal = table6bVal;
+  const table8bVal = addBreakdowns(table6bVal, table6hVal);
   const raw8aMinus8b = subtractBreakdowns(table8aVal, table8bVal);
   const table8cVal = emptyBreakdown();
   const table8dDiff: TaxBreakdown = {
@@ -6737,7 +6763,7 @@ export function buildGstr9WorkingRows(
 
     // Part III: Table 8
     makeWorking('8A', 'Part III', 'ITC as per GSTR-2B [Table 3(I) thereof] / Table 8A Register', table8aRegister ? 'Table 8A Register Net' : gstr9System && sys8a > 0 ? 'GSTR-9 System 8A' : 'GSTR-2B Net (B2B - CDNR)', table8aVal, sys8a, 'Non-editable on portal; benchmarked against 8B in Table 8D.'),
-    makeWorking('8B', 'Part III', 'ITC as per sum total of 6(B) above', 'Table 6B (GSTR-3B 4A5)', table8bVal, 0, 'Auto-linked to Table 6B.'),
+    makeWorking('8B', 'Part III', 'ITC as per sum total of 6(B) and 6(H) above', 'Table 6B + 6H (GSTR-3B 4A5 + 4D1)', table8bVal, 0, 'Auto-linked to Table 6B + 6H (excludes RCM, Imports, ISD, and prior-FY ITC in 6A1).'),
     makeWorking('8C', 'Part III', 'ITC on inward supplies received in FY availed in next FY', 'Next-FY Claimed ITC (Manual / 8A Buffer)', table8cVal, 0, taxTotal(raw8aMinus8b) > 1 ? `Positive 8A-8B buffer of ₹${taxTotal(raw8aMinus8b).toLocaleString('en-IN')} detected — enter here if availed in Apr–Nov next FY.` : '0.00 unless FY invoices were claimed in next FY GSTR-3B.'),
     makeWorking('8D', 'Part III', 'Difference [8A - (8B + 8C)]', 'Formula: 8A - (8B + 8C)', table8dDiff, 0, taxTotal(table8dDiff) >= 0 ? 'Positive 8D: allocate to 8C (next-FY claim) or 8E (not availed).' : 'Negative 8D (Claimed > 8A): review missing 2B invoices / reverse via DRC-03.'),
     makeWorking('8E', 'Part III', 'ITC available but not availed (lapsed if not in 8C/8F)', 'Auto from positive 8D', table8eVal, 0, 'Reduce by amount declared in 8C once verified against next FY GSTR-3B.'),
@@ -6955,6 +6981,576 @@ export function buildDrc03Checklist(
   return checks;
 }
 
+function toHeadAmounts(b: TaxBreakdown | null | undefined, cess = 0): Table8HeadAmounts {
+  const igst = round2(b?.igst ?? 0);
+  const cgst = round2(b?.cgst ?? 0);
+  const sgst = round2(b?.sgst ?? 0);
+  const cessVal = round2(cess);
+  return {
+    igst,
+    cgst,
+    sgst,
+    cess: cessVal,
+    total: round2(igst + cgst + sgst + cessVal),
+  };
+}
+
+function subtractHeads(a: Table8HeadAmounts, b: Table8HeadAmounts): Table8HeadAmounts {
+  const igst = round2(a.igst - b.igst);
+  const cgst = round2(a.cgst - b.cgst);
+  const sgst = round2(a.sgst - b.sgst);
+  const cess = round2(a.cess - b.cess);
+  return { igst, cgst, sgst, cess, total: round2(igst + cgst + sgst + cess) };
+}
+
+function addHeads(...items: Table8HeadAmounts[]): Table8HeadAmounts {
+  return items.reduce(
+    (acc, cur) => {
+      const igst = round2(acc.igst + cur.igst);
+      const cgst = round2(acc.cgst + cur.cgst);
+      const sgst = round2(acc.sgst + cur.sgst);
+      const cess = round2(acc.cess + cur.cess);
+      return { igst, cgst, sgst, cess, total: round2(igst + cgst + sgst + cess) };
+    },
+    { igst: 0, cgst: 0, sgst: 0, cess: 0, total: 0 },
+  );
+}
+
+function parseDocYearMonth(dateStr: string | undefined): string | null {
+  if (!dateStr) return null;
+  const s = dateStr.trim();
+  if (!s) return null;
+  const iso = s.match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})/);
+  if (iso) {
+    return `${iso[1]}-${iso[2].padStart(2, '0')}`;
+  }
+  const dmyNum = s.match(/^(\d{1,2})[-/](\d{1,2})[-/](\d{2,4})/);
+  if (dmyNum) {
+    const yr = dmyNum[3].length === 2 ? `20${dmyNum[3]}` : dmyNum[3];
+    return `${yr}-${dmyNum[2].padStart(2, '0')}`;
+  }
+  const monthNames: Record<string, string> = {
+    jan: '01', feb: '02', mar: '03', apr: '04', may: '05', jun: '06',
+    jul: '07', aug: '08', sep: '09', oct: '10', nov: '11', dec: '12',
+  };
+  const dmyMon = s.match(/^(\d{1,2})[-\s/]([a-z]{3})[a-z]*[-\s/](\d{2,4})/i);
+  if (dmyMon) {
+    const m = monthNames[dmyMon[2].toLowerCase()];
+    if (m) {
+      const yr = dmyMon[3].length === 2 ? `20${dmyMon[3]}` : dmyMon[3];
+      return `${yr}-${m}`;
+    }
+  }
+  return null;
+}
+
+export function buildTable8ReconciliationReport(
+  months: MonthlyGstRecord[],
+  gstr9System: Gstr9SystemSummary | null,
+  table8aRegister: Table8aRegisterSummary | null,
+  taxLiabilitySummary: TaxLiabilityComparisonSummary | null,
+  transactionMismatches: TransactionMismatchItem[],
+  portal2bItems: ExtractedInvoiceRow[] = [],
+  table8aItems: ExtractedInvoiceRow[] = [],
+): Table8ReconciliationReport {
+  const financialYear =
+    taxLiabilitySummary?.financialYear || gstr9System?.financialYear || '2025-26';
+  const fyMatch = financialYear.match(/(\d{4})/);
+  const fyStartYear = fyMatch ? Number(fyMatch[1]) : 2025;
+  const fyStartMonthKey = `${fyStartYear}-04`;
+  const fyEndMonthKey = `${fyStartYear + 1}-03`;
+
+  const ann2bB2b = sumAnnualField(months, (m) => m.inwardGstr2b);
+  const ann2bCdnr = sumAnnualField(months, (m) => m.creditNote2b);
+  const ann2bNet: TaxBreakdown = {
+    taxableValue: round2(ann2bB2b.sum.taxableValue - ann2bCdnr.sum.taxableValue),
+    igst: round2(ann2bB2b.sum.igst - ann2bCdnr.sum.igst),
+    cgst: round2(ann2bB2b.sum.cgst - ann2bCdnr.sum.cgst),
+    sgst: round2(ann2bB2b.sum.sgst - ann2bCdnr.sum.sgst),
+  };
+
+  const ann6B = sumAnnualField(months, (m) => m.inwardGstr3bItc).sum;
+  const ann6H = sumAnnualField(months, (m) => m.itcReclaimed4d1 ?? null).sum;
+  const ann6D = sumAnnualField(months, (m) => m.rcmClaimed3b).sum;
+  const ann4B1 = sumAnnualField(months, (m) => m.itcReversed4b1 ?? null).sum;
+  const ann4B2 = sumAnnualField(months, (m) => m.itcReversed4b2 ?? null).sum;
+
+  // Step 2 & Step 3 invoice-level composite & spillover diagnostics
+  let matchedInvoices = 0;
+  let matchedTax = 0;
+  let onlyInPortalCount = 0;
+  let onlyInPortalTax = 0;
+  let onlyInTallyCount = 0;
+  let onlyInTallyTax = 0;
+  for (const t of transactionMismatches) {
+    if (t.status === 'matched' || t.status === 'value_mismatch') {
+      matchedInvoices++;
+      const pTax = t.portal2b
+        ? t.portal2b.igst + t.portal2b.cgst + t.portal2b.sgst
+        : t.table8a
+          ? t.table8a.igst + t.table8a.cgst + t.table8a.sgst
+          : 0;
+      matchedTax = round2(matchedTax + pTax);
+    } else if (t.status === 'only_in_portal_2b' || t.status === 'only_in_table_8a') {
+      onlyInPortalCount++;
+      const pTax = t.portal2b
+        ? t.portal2b.igst + t.portal2b.cgst + t.portal2b.sgst
+        : t.table8a
+          ? t.table8a.igst + t.table8a.cgst + t.table8a.sgst
+          : 0;
+      onlyInPortalTax = round2(onlyInPortalTax + pTax);
+    } else if (t.status === 'only_in_tally') {
+      onlyInTallyCount++;
+      const tTax = t.tally ? t.tally.igst + t.tally.cgst + t.tally.sgst : 0;
+      onlyInTallyTax = round2(onlyInTallyTax + tTax);
+    }
+  }
+
+  let priorFyIn2bCount = 0;
+  let priorFyIn2bTax = 0;
+  let priorFyIn2bBd = emptyBreakdown();
+  let nextFySpilloverCount = 0;
+  let nextFySpilloverTax = 0;
+  let nextFySpilloverBd = emptyBreakdown();
+
+  for (const row of portal2bItems) {
+    const sign = row.isCreditNote ? -1 : 1;
+    const tax = sign * (row.igst + row.cgst + row.sgst);
+    const docYm = parseDocYearMonth(row.date);
+    if (docYm && docYm < fyStartMonthKey && row.monthKey >= fyStartMonthKey && row.monthKey <= fyEndMonthKey) {
+      priorFyIn2bCount++;
+      priorFyIn2bTax = round2(priorFyIn2bTax + tax);
+      priorFyIn2bBd = {
+        taxableValue: round2(priorFyIn2bBd.taxableValue + sign * row.taxableValue),
+        igst: round2(priorFyIn2bBd.igst + sign * row.igst),
+        cgst: round2(priorFyIn2bBd.cgst + sign * row.cgst),
+        sgst: round2(priorFyIn2bBd.sgst + sign * row.sgst),
+      };
+    } else if (row.monthKey > fyEndMonthKey && (!docYm || (docYm >= fyStartMonthKey && docYm <= fyEndMonthKey))) {
+      nextFySpilloverCount++;
+      nextFySpilloverTax = round2(nextFySpilloverTax + tax);
+      nextFySpilloverBd = {
+        taxableValue: round2(nextFySpilloverBd.taxableValue + sign * row.taxableValue),
+        igst: round2(nextFySpilloverBd.igst + sign * row.igst),
+        cgst: round2(nextFySpilloverBd.cgst + sign * row.cgst),
+        sgst: round2(nextFySpilloverBd.sgst + sign * row.sgst),
+      };
+    }
+  }
+  if (nextFySpilloverCount === 0) {
+    for (const row of table8aItems) {
+      if (row.monthKey > fyEndMonthKey && !row.isIneligible) {
+        const sign = row.isCreditNote ? -1 : 1;
+        nextFySpilloverCount++;
+        nextFySpilloverTax = round2(nextFySpilloverTax + sign * (row.igst + row.cgst + row.sgst));
+        nextFySpilloverBd = {
+          taxableValue: round2(nextFySpilloverBd.taxableValue + sign * row.taxableValue),
+          igst: round2(nextFySpilloverBd.igst + sign * row.igst),
+          cgst: round2(nextFySpilloverBd.cgst + sign * row.cgst),
+          sgst: round2(nextFySpilloverBd.sgst + sign * row.sgst),
+        };
+      }
+    }
+  }
+
+  // Core Table 8 Calculations
+  const t8aSystemSum = gstr9System
+    ? gstr9System.table8aAutoItc.igst + gstr9System.table8aAutoItc.cgst + gstr9System.table8aAutoItc.sgst
+    : 0;
+  const head8A = toHeadAmounts(
+    table8aRegister
+      ? table8aRegister.netAvailable8a
+      : gstr9System && t8aSystemSum > 0
+        ? gstr9System.table8aAutoItc
+        : ann2bNet,
+  );
+  const head8B = addHeads(toHeadAmounts(ann6B), toHeadAmounts(ann6H));
+  const head8C = toHeadAmounts(nextFySpilloverBd);
+  const head8D = subtractHeads(head8A, addHeads(head8B, head8C));
+
+  const rawIneligHead = toHeadAmounts(table8aRegister?.ineligible ?? null);
+  const rawWrongPosHead = toHeadAmounts(table8aRegister?.wrongPosIneligible ?? null);
+  const rawSec175Head: Table8HeadAmounts = {
+    igst: round2(Math.max(0, rawIneligHead.igst - rawWrongPosHead.igst)),
+    cgst: round2(Math.max(0, rawIneligHead.cgst - rawWrongPosHead.cgst)),
+    sgst: round2(Math.max(0, rawIneligHead.sgst - rawWrongPosHead.sgst)),
+    cess: 0,
+    total: 0,
+  };
+  rawSec175Head.total = round2(rawSec175Head.igst + rawSec175Head.cgst + rawSec175Head.sgst);
+
+  // Allocate variance into Working Paper Bridge (Audit & Notice Defense) per head
+  const reclaim6HHead = toHeadAmounts(ann6H);
+  const bridgeItem1: Table8HeadAmounts = { igst: 0, cgst: 0, sgst: 0, cess: 0, total: 0 };
+  const bridgeItem2: Table8HeadAmounts = { igst: 0, cgst: 0, sgst: 0, cess: 0, total: 0 };
+  const bridgeItem3: Table8HeadAmounts = { igst: 0, cgst: 0, sgst: 0, cess: 0, total: 0 };
+  const bridgeItem4: Table8HeadAmounts = { igst: 0, cgst: 0, sgst: 0, cess: 0, total: 0 };
+  const bridgeItem5: Table8HeadAmounts = { igst: 0, cgst: 0, sgst: 0, cess: 0, total: 0 };
+
+  for (const h of ['igst', 'cgst', 'sgst', 'cess'] as const) {
+    const diff = head8D[h];
+    if (diff > 0) {
+      let rem = diff;
+      const wp = Math.min(rem, rawWrongPosHead[h]);
+      bridgeItem2[h] = round2(wp);
+      rem = round2(rem - wp);
+
+      const s17 = Math.min(rem, rawSec175Head[h]);
+      bridgeItem1[h] = round2(s17);
+      rem = round2(rem - s17);
+
+      bridgeItem3[h] = round2(rem);
+    } else if (diff < 0) {
+      // Negative variance in 8D explained by prior-year reversed ITC reclaimed via 6H (4D1)
+      const absDiff = Math.abs(diff);
+      const revAvail = Math.min(absDiff, reclaim6HHead[h]);
+      if (revAvail > 0) {
+        bridgeItem4[h] = round2(-revAvail);
+      }
+    }
+  }
+  for (const item of [bridgeItem1, bridgeItem2, bridgeItem3, bridgeItem4, bridgeItem5]) {
+    item.total = round2(item.igst + item.cgst + item.sgst + item.cess);
+  }
+
+  const head8F = addHeads(bridgeItem1, bridgeItem2);
+  const head8E = { ...bridgeItem3 };
+  const head8G = toHeadAmounts({
+    taxableValue: 0,
+    igst: taxLiabilitySummary?.totals.importGoods2b.igst ?? 0,
+    cgst: 0,
+    sgst: 0,
+  });
+  const head8H = toHeadAmounts(taxLiabilitySummary?.totals.importGoods3b ?? null);
+  const head8H1: Table8HeadAmounts = { igst: 0, cgst: 0, sgst: 0, cess: 0, total: 0 };
+  const head8I = subtractHeads(head8G, addHeads(head8H, head8H1));
+  const head8J: Table8HeadAmounts = {
+    igst: head8I.igst > 0 ? head8I.igst : 0,
+    cgst: 0,
+    sgst: 0,
+    cess: head8I.cess > 0 ? head8I.cess : 0,
+    total: round2((head8I.igst > 0 ? head8I.igst : 0) + (head8I.cess > 0 ? head8I.cess : 0)),
+  };
+  const head8K = addHeads(head8E, head8F, head8J);
+
+  const explainedSum = addHeads(bridgeItem1, bridgeItem2, bridgeItem3, bridgeItem4, bridgeItem5);
+  const unreconciled = subtractHeads(head8D, explainedSum);
+  const isReconciledZero = Math.abs(unreconciled.total) <= 1;
+
+  const coreFormulaRows: Table8CoreRow[] = [
+    {
+      tableRow: '8A',
+      description: 'ITC as per GSTR-2B (Table 3 & 5 thereof)',
+      sourceCalculation: table8aRegister
+        ? 'Table 8A Document Details Excel (excludes RCM & Imports)'
+        : gstr9System && t8aSystemSum > 0
+          ? 'GSTR-9 System Auto-Drafted 8A (excludes RCM & Imports)'
+          : 'GSTR-2B Net Non-RCM Fallback (B2B - CDNR)',
+      amounts: head8A,
+    },
+    {
+      tableRow: '8B',
+      description: 'ITC as per sum total of 6(B) and 6(H)',
+      sourceCalculation: 'ITC availed in current FY GSTR-3B [4A(5) + 4D(1)], excl. RCM, Imports, ISD & 6A1',
+      amounts: head8B,
+    },
+    {
+      tableRow: '8C',
+      description: 'ITC on inward supplies received during FY but availed in next FY',
+      sourceCalculation:
+        head8C.total > 0
+          ? 'Detected Apr–Oct next-FY GSTR-2B spillover eligible u/s 16(4)'
+          : 'Apr–Oct of subsequent FY GSTR-3B claims (upload/enter if availed next FY)',
+      amounts: head8C,
+    },
+    {
+      tableRow: '8D',
+      description: 'Difference [= 8A - (8B + 8C)]',
+      sourceCalculation: 'Formula: 8A - (8B + 8C)',
+      amounts: head8D,
+      highlight: head8D.total < -1 ? 'alert' : 'subtotal',
+    },
+    {
+      tableRow: '8E',
+      description: 'ITC available but not availed (out of 8D)',
+      sourceCalculation: 'Eligible FY ITC reflected in 8A missed/unclaimed (time-barred u/s 16(4))',
+      amounts: head8E,
+    },
+    {
+      tableRow: '8F',
+      description: 'ITC available but ineligible (out of 8D)',
+      sourceCalculation:
+        rawIneligHead.total > 0
+          ? 'Blocked credit u/s 17(5), non-business use, or wrong POS in Table 8A'
+          : 'Sec 17(5) / Wrong POS not availed in 3B',
+      amounts: head8F,
+    },
+    {
+      tableRow: '8G',
+      description: 'IGST paid on Import of Goods (including supplies from SEZ)',
+      sourceCalculation: taxLiabilitySummary
+        ? 'Portal Sec 5 / ICEGATE Bill of Entry IGST paid'
+        : 'ICEGATE / Bill of Entry IGST paid',
+      amounts: head8G,
+    },
+    {
+      tableRow: '8H',
+      description: 'IGST credit availed on Import of Goods in current FY [Table 6(E)]',
+      sourceCalculation: 'GSTR-3B Table 4(A)(1) mapped to Table 6(E)',
+      amounts: head8H,
+    },
+    {
+      tableRow: '8H1',
+      description: 'IGST credit on Import of Goods availed in Apr–Oct of next FY',
+      sourceCalculation: 'Next-FY import IGST claims (u/s 16(4))',
+      amounts: head8H1,
+    },
+    {
+      tableRow: '8I',
+      description: 'Difference on Import of Goods [= 8G - (8H + 8H1)]',
+      sourceCalculation: 'Formula: 8G - (8H + 8H1)',
+      amounts: head8I,
+      highlight: 'subtotal',
+    },
+    {
+      tableRow: '8J',
+      description: 'ITC available but not availed on Import of Goods (out of 8I)',
+      sourceCalculation: 'Unclaimed ICEGATE IGST balance (> 0 from 8I)',
+      amounts: head8J,
+    },
+    {
+      tableRow: '8K',
+      description: 'Total ITC to be lapsed in current FY [= 8E + 8F + 8J]',
+      sourceCalculation: 'Formula: 8E + 8F + 8J',
+      amounts: head8K,
+      highlight: 'total',
+    },
+  ];
+
+  // Step 1-3 Workflow Checks
+  const step2Diff8aVs2b = subtractHeads(head8A, toHeadAmounts(ann2bNet));
+  const total2bTax = round2(ann2bNet.igst + ann2bNet.cgst + ann2bNet.sgst);
+  const netReversalTax = round2(
+    ann4B1.igst + ann4B1.cgst + ann4B1.sgst + ann4B2.igst + ann4B2.cgst + ann4B2.sgst,
+  );
+  const net2bCdnrHead = toHeadAmounts(ann2bCdnr.sum);
+  const reg8aCdnrHead = toHeadAmounts(table8aRegister?.creditNotes ?? null);
+  const cn3bHead = toHeadAmounts(sumAnnualField(months, (m) => m.creditNote3bItc).sum);
+
+  const workflowChecks: Table8WorkflowCheckItem[] = [
+    {
+      stepGroup: 'step1_extract',
+      category: 'Step 1: Datasets Aligned',
+      particulars: 'Table 8A Portal Net vs Monthly GSTR-2B Non-RCM vs Books (Tally ITC)',
+      status: table8aRegister || total2bTax > 0 ? 'ok' : 'info',
+      igst: head8A.igst,
+      cgst: head8A.cgst,
+      sgst: head8A.sgst,
+      total: head8A.total,
+      auditGuidance: `${months.length} FY month(s) aligned; Tally Purchase Net ITC ₹${round2(
+        sumAnnualField(months, (m) => m.purchaseTally).sum.igst +
+          sumAnnualField(months, (m) => m.purchaseTally).sum.cgst +
+          sumAnnualField(months, (m) => m.purchaseTally).sum.sgst -
+          (sumAnnualField(months, (m) => m.creditNoteTally).sum.igst +
+            sumAnnualField(months, (m) => m.creditNoteTally).sum.cgst +
+            sumAnnualField(months, (m) => m.creditNoteTally).sum.sgst),
+      ).toLocaleString('en-IN')}.`,
+    },
+    {
+      stepGroup: 'step2_8a_vs_2b',
+      category: 'Step 2: 8A vs GSTR-2B Net Gap',
+      particulars: 'Portal Table 8A minus Raw Monthly GSTR-2B Non-RCM Net',
+      status: Math.abs(step2Diff8aVs2b.total) <= 10 ? 'ok' : 'attention',
+      igst: step2Diff8aVs2b.igst,
+      cgst: step2Diff8aVs2b.cgst,
+      sgst: step2Diff8aVs2b.sgst,
+      total: step2Diff8aVs2b.total,
+      auditGuidance:
+        Math.abs(step2Diff8aVs2b.total) <= 10
+          ? 'Table 8A matches GSTR-2B Non-RCM net ITC cleanly.'
+          : 'Review Prior-Year Spillover Exclusions, Current-Year Next-FY Spillover Inclusions, and IMS Pending/Rejected invoices.',
+    },
+    {
+      stepGroup: 'step2_8a_vs_2b',
+      category: 'Step 2: Prior-Year Spillover Exclusion',
+      particulars: 'Prev-FY invoices appearing in Apr–Oct GSTR-2B of current FY (excluded from 8A)',
+      status: priorFyIn2bCount > 0 ? 'attention' : 'ok',
+      igst: round2(priorFyIn2bBd.igst),
+      cgst: round2(priorFyIn2bBd.cgst),
+      sgst: round2(priorFyIn2bBd.sgst),
+      total: priorFyIn2bTax,
+      auditGuidance:
+        priorFyIn2bCount > 0
+          ? `${priorFyIn2bCount} prior-FY invoice(s) detected in current-FY GSTR-2B (if claimed in current FY 3B, separate into Table 6A1).`
+          : 'No prior-FY invoice spillover detected in uploaded GSTR-2B line items.',
+    },
+    {
+      stepGroup: 'step2_8a_vs_2b',
+      category: 'Step 2: Current-Year Spillover Inclusion',
+      particulars: 'Current-FY invoices reported late in Apr–Oct GSTR-2B of next FY (included in 8A)',
+      status: nextFySpilloverCount > 0 ? 'attention' : 'info',
+      igst: round2(nextFySpilloverBd.igst),
+      cgst: round2(nextFySpilloverBd.cgst),
+      sgst: round2(nextFySpilloverBd.sgst),
+      total: nextFySpilloverTax,
+      auditGuidance:
+        nextFySpilloverCount > 0
+          ? `${nextFySpilloverCount} next-FY GSTR-2B row(s) detected — verify claim under Table 8C (within Sec 16(4)).`
+          : 'Upload Apr–Oct next-FY GSTR-2B exports if suppliers reported FY invoices after March.',
+    },
+    {
+      stepGroup: 'step2_8a_vs_2b',
+      category: 'Step 2: Excluded Categories & IMS',
+      particulars: 'RCM (6D), Import of Goods (6E/8G), ISD (6G) & IMS Pending/Rejected excluded from 8A',
+      status: 'info',
+      igst: round2(ann6D.igst + head8G.igst),
+      cgst: round2(ann6D.cgst),
+      sgst: round2(ann6D.sgst),
+      total: round2(ann6D.igst + ann6D.cgst + ann6D.sgst + head8G.total),
+      auditGuidance:
+        'RCM ITC (Table 6D), Imports (6E/8G), ISD (6G) and Pending/Rejected IMS invoices are excluded from Table 8A by GSTN design.',
+    },
+    {
+      stepGroup: 'step3_8a_vs_3b',
+      category: 'Step 3: Composite Key Invoice Matching',
+      particulars: 'GSTIN + Normalized Invoice No. + FY Matching (Portal 2B / 8A vs Tally)',
+      status: onlyInPortalCount + onlyInTallyCount > 0 ? 'attention' : 'ok',
+      igst: 0,
+      cgst: 0,
+      sgst: 0,
+      total: matchedTax,
+      auditGuidance: `Matched: ${matchedInvoices} (₹${matchedTax.toLocaleString('en-IN')}) · Only Portal 8A/2B: ${onlyInPortalCount} (₹${onlyInPortalTax.toLocaleString('en-IN')}) · Only Tally: ${onlyInTallyCount} (₹${onlyInTallyTax.toLocaleString('en-IN')}).`,
+    },
+    {
+      stepGroup: 'step3_8a_vs_3b',
+      category: 'Step 3: Reclaim & Prior-Year 6A1',
+      particulars: 'Rule 37/37A Reclaim in 6H (4D1) & Prior-FY ITC separation in Table 6A1',
+      status: reclaim6HHead.total > 0 ? 'attention' : 'ok',
+      igst: reclaim6HHead.igst,
+      cgst: reclaim6HHead.cgst,
+      sgst: reclaim6HHead.sgst,
+      total: reclaim6HHead.total,
+      auditGuidance:
+        reclaim6HHead.total > 0
+          ? `₹${reclaim6HHead.total.toLocaleString('en-IN')} reclaimed in 4D(1)/Table 6H (feeds 8B; if original invoice was prior FY, explains negative 8D in Working Paper Item 4).`
+          : 'Confirm any prior-FY ITC availed in current FY is isolated in Table 6A1 so Table 8B stays accurate.',
+    },
+    {
+      stepGroup: 'step3_8a_vs_3b',
+      category: 'Step 3: Credit Notes (CDNR) & Sec 17(5)',
+      particulars: 'Supplier CDNR Netting in 6B/7 & Blocked Credit 4B(1) vs 8F Alignment',
+      status: 'info',
+      igst: round2(reg8aCdnrHead.total > 0 ? reg8aCdnrHead.igst : net2bCdnrHead.igst),
+      cgst: round2(reg8aCdnrHead.total > 0 ? reg8aCdnrHead.cgst : net2bCdnrHead.cgst),
+      sgst: round2(reg8aCdnrHead.total > 0 ? reg8aCdnrHead.sgst : net2bCdnrHead.sgst),
+      total: round2(reg8aCdnrHead.total > 0 ? reg8aCdnrHead.total : net2bCdnrHead.total),
+      auditGuidance: `2B CDNR: ₹${net2bCdnrHead.total.toLocaleString('en-IN')} · 3B CN Adj: ₹${cn3bHead.total.toLocaleString('en-IN')} · 3B 4(B) Reversal (Rules 38/42/43 & 17(5)): ₹${netReversalTax.toLocaleString('en-IN')}.`,
+    },
+  ];
+
+  const workingPaperBridge: Table8BridgeRow[] = [
+    {
+      key: 'bridge-8a',
+      particulars: 'A. ITC as per Table 8A (Portal Excel)',
+      amounts: head8A,
+      rowRole: 'base',
+      note: 'Table 8A Document Details / System 8A Net',
+    },
+    {
+      key: 'bridge-8b',
+      particulars: 'Less: ITC availed in current FY (Table 8B = 6B + 6H)',
+      amounts: head8B,
+      rowRole: 'less',
+      note: 'GSTR-3B 4A(5) + 4D(1) Reclaimed',
+    },
+    {
+      key: 'bridge-8c',
+      particulars: 'Less: ITC availed in Apr–Oct of next FY (Table 8C)',
+      amounts: head8C,
+      rowRole: 'less',
+      note: 'Sec 16(4) Next-FY Spillover Claim',
+    },
+    {
+      key: 'bridge-8d',
+      particulars: 'B. Net Difference (Table 8D) [= A - (8B + 8C)]',
+      amounts: head8D,
+      rowRole: 'net_diff',
+      note: isReconciledZero ? 'Explained in Breakup below' : 'Review Breakup & Excess/Unmatched ITC',
+    },
+    {
+      key: 'bridge-hdr',
+      particulars: 'Breakup of Variance (8D):',
+      amounts: { igst: 0, cgst: 0, sgst: 0, cess: 0, total: 0 },
+      rowRole: 'section_header',
+    },
+    {
+      key: 'bridge-1',
+      particulars: '1. Ineligible ITC u/s 17(5) / Rule 42-43 not availed (Table 8F)',
+      amounts: bridgeItem1,
+      rowRole: 'breakup_add',
+      note: 'Auto from 8A Ineligible rows (excl. POS)',
+    },
+    {
+      key: 'bridge-2',
+      particulars: '2. Wrong POS / B2B reflected in 8A but ineligible (Table 8F)',
+      amounts: bridgeItem2,
+      rowRole: 'breakup_add',
+      note: 'Auto from 8A POS-tagged Ineligible rows',
+    },
+    {
+      key: 'bridge-3',
+      particulars: '3. Eligible ITC missed / lapsed (Table 8E)',
+      amounts: bridgeItem3,
+      rowRole: 'breakup_add',
+      note: 'Positive residual unclaimed FY ITC',
+    },
+    {
+      key: 'bridge-4',
+      particulars: "4. Reclaim of earlier year's reversed ITC included in 6H (Negative variance)",
+      amounts: bridgeItem4,
+      rowRole: 'breakup_less',
+      note: 'Rule 37/37A Reclaim offset against negative 8D',
+    },
+    {
+      key: 'bridge-5',
+      particulars: '5. Invoices in transit (Goods received in next FY - Sec 16(2)(b))',
+      amounts: bridgeItem5,
+      rowRole: 'breakup_add',
+      note: 'Manual adjustment if goods received after March 31',
+    },
+    {
+      key: 'bridge-unrec',
+      particulars: 'Unreconciled Difference (Must be Zero)',
+      amounts: unreconciled,
+      rowRole: 'unreconciled',
+      note: isReconciledZero
+        ? 'BALANCED (₹0.00) — Audit & Notice Defense ready'
+        : 'UNRECONCILED VARIANCE — Check Excess 3B Claim vs 8A or Missing Invoices',
+    },
+  ];
+
+  return {
+    financialYear,
+    gstin: taxLiabilitySummary?.gstin,
+    coreFormulaRows,
+    workflowChecks,
+    workingPaperBridge,
+    isReconciledZero,
+    compositeMatchStats: {
+      matchedInvoices,
+      matchedTax,
+      onlyInPortalCount,
+      onlyInPortalTax,
+      onlyInTallyCount,
+      onlyInTallyTax,
+      priorFyIn2bCount,
+      priorFyIn2bTax,
+      nextFySpilloverCount,
+      nextFySpilloverTax,
+    },
+  };
+}
+
 export async function runGstExtractionPipeline(inputs: ExtractionInputs): Promise<{
   months: MonthlyGstRecord[];
   variances: VarianceFlag[];
@@ -6970,6 +7566,7 @@ export async function runGstExtractionPipeline(inputs: ExtractionInputs): Promis
   gstr9HsnOutward: HsnSummaryItem[];
   gstr9HsnInward: HsnSummaryItem[];
   taxLiabilitySummary: TaxLiabilityComparisonSummary | null;
+  table8Reconciliation: Table8ReconciliationReport;
   drc03Checklist: Drc03ActionItem[];
 }> {
   const sources: ParsedSourceInfo[] = [];
@@ -7407,6 +8004,15 @@ export async function runGstExtractionPipeline(inputs: ExtractionInputs): Promis
     gstr9Table9Rows,
     taxLiabilitySummary,
   );
+  const table8Reconciliation = buildTable8ReconciliationReport(
+    months,
+    gstr9System,
+    table8aRegister,
+    taxLiabilitySummary,
+    transactionMismatches,
+    portal2bItems,
+    table8aItems,
+  );
   const drc03Checklist = buildDrc03Checklist(
     months,
     gstr9System,
@@ -7430,6 +8036,7 @@ export async function runGstExtractionPipeline(inputs: ExtractionInputs): Promis
     gstr9HsnOutward,
     gstr9HsnInward,
     taxLiabilitySummary,
+    table8Reconciliation,
     drc03Checklist,
   };
 }
