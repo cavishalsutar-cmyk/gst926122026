@@ -4587,11 +4587,25 @@ function mergeTable8aRegisters(a: Table8aRegisterSummary, b: Table8aRegisterSumm
     a.wrongPosIneligible ?? emptyBreakdown(),
     b.wrongPosIneligible ?? emptyBreakdown(),
   );
+  const grossB2b = addBreakdowns(a.grossB2b ?? emptyBreakdown(), b.grossB2b ?? emptyBreakdown());
+  const rcmExcluded = addBreakdowns(a.rcmExcluded ?? emptyBreakdown(), b.rcmExcluded ?? emptyBreakdown());
+  const amendedAdjustment = addBreakdowns(
+    a.amendedAdjustment ?? emptyBreakdown(),
+    b.amendedAdjustment ?? emptyBreakdown(),
+  );
+  const nextFySpillover8c = addBreakdowns(
+    a.nextFySpillover8c ?? emptyBreakdown(),
+    b.nextFySpillover8c ?? emptyBreakdown(),
+  );
   return {
     eligibleB2b,
     creditNotes,
     ineligible,
     wrongPosIneligible,
+    grossB2b,
+    rcmExcluded,
+    amendedAdjustment,
+    nextFySpillover8c,
     netAvailable8a: {
       taxableValue: round2(eligibleB2b.taxableValue - creditNotes.taxableValue),
       igst: round2(eligibleB2b.igst - creditNotes.igst),
@@ -4799,17 +4813,96 @@ export async function extractTable8aFile(
   let creditNotes = emptyBreakdown();
   let ineligible = emptyBreakdown();
   let wrongPosIneligible = emptyBreakdown();
+  let grossB2b = emptyBreakdown();
+  let rcmExcluded = emptyBreakdown();
+  let nextFySpillover8c = emptyBreakdown();
   let rowCount = 0;
   let eligibleRows = 0;
   let ineligibleRows = 0;
   const sheetBreakdown: Table8aRegisterSummary['sheetBreakdown'] = [];
   const items: ExtractedInvoiceRow[] = [];
 
+  const detect8aExtraCols = (
+    rows: unknown[][],
+    hdrIdx: number,
+    baseIgstCol: number,
+    baseCgstCol: number,
+    baseSgstCol: number,
+  ) => {
+    let eligibilityCol = -1;
+    let reasonCol = -1;
+    let noteTypeCol = -1;
+    let rcmCol = -1;
+    let actualIgstCol = -1;
+    let actualCgstCol = -1;
+    let actualSgstCol = -1;
+
+    for (let rr = Math.max(0, hdrIdx - 1); rr <= Math.min(rows.length - 1, hdrIdx + 1); rr++) {
+      const hdrRow = rows[rr] || [];
+      hdrRow.forEach((cell, idx) => {
+        const c = normalizeHeaderCell(cell);
+        if (!c || c.length > 75) return;
+        if (
+          eligibilityCol === -1 &&
+          (c.includes('itc avail') || c.includes('eligib') || c === 'status' || c.includes('itc status'))
+        ) {
+          eligibilityCol = idx;
+        }
+        if (reasonCol === -1 && (c.includes('reason') || c.includes('remark'))) {
+          reasonCol = idx;
+        }
+        if (
+          noteTypeCol === -1 &&
+          (c.includes('note type') || c.includes('doc type') || c.includes('document type'))
+        ) {
+          noteTypeCol = idx;
+        }
+        if (rcmCol === -1 && c.includes('reverse charge')) {
+          rcmCol = idx;
+        }
+      });
+    }
+
+    // GSTN R9_8A places "Actual ITC amount considered for 8A Summary computation" right AFTER ITC Availability
+    if (eligibilityCol >= 0) {
+      for (let rr = Math.max(0, hdrIdx - 1); rr <= Math.min(rows.length - 1, hdrIdx + 1); rr++) {
+        const hdrRow = rows[rr] || [];
+        hdrRow.forEach((cell, idx) => {
+          if (idx <= eligibilityCol) return;
+          const c = normalizeHeaderCell(cell);
+          if (!c || /\brate\b/.test(c)) return;
+          if (actualIgstCol === -1 && (c.includes('igst') || c.includes('integrated'))) actualIgstCol = idx;
+          if (actualCgstCol === -1 && (c.includes('cgst') || c.includes('central'))) actualCgstCol = idx;
+          if (
+            actualSgstCol === -1 &&
+            (c.includes('sgst') || c.includes('utgst') || c.includes('state/ut') || c.includes('state tax'))
+          ) {
+            actualSgstCol = idx;
+          }
+        });
+      }
+    }
+
+    const hasActualCols =
+      actualIgstCol > baseIgstCol || actualCgstCol > baseCgstCol || actualSgstCol > baseSgstCol;
+
+    return {
+      eligibilityCol,
+      reasonCol,
+      noteTypeCol,
+      rcmCol,
+      actualIgstCol: hasActualCols ? actualIgstCol : -1,
+      actualCgstCol: hasActualCols ? actualCgstCol : -1,
+      actualSgstCol: hasActualCols ? actualSgstCol : -1,
+    };
+  };
+
   const scanWorkbookSheets = (includeSummaryTabs: boolean) => {
     for (const sheetName of workbook.SheetNames) {
       const lowerSheet = sheetName.trim().toLowerCase();
       if (
         lowerSheet === 'read me' ||
+        lowerSheet === 'notes' ||
         lowerSheet.includes('instruction') ||
         (!includeSummaryTabs && lowerSheet === 'summary')
       ) {
@@ -4823,44 +4916,21 @@ export async function extractTable8aFile(
       });
       if (rows.length <= 1) continue;
 
-      const { headerRowIdx, taxableCol, igstCol, cgstCol, sgstCol, periodCol } = findGstr2bHeaderAndCols(rows);
+      let { headerRowIdx, taxableCol, igstCol, cgstCol, sgstCol, periodCol } = findGstr2bHeaderAndCols(rows);
       if (taxableCol === -1 && igstCol === -1 && cgstCol === -1 && sgstCol === -1) continue;
 
-      const { gstinCol, partyCol, docNoCol, dateCol } = findPortalMetadataCols(rows, headerRowIdx);
+      let { gstinCol, partyCol, docNoCol, dateCol } = findPortalMetadataCols(rows, headerRowIdx);
       const sheetPeriod = extractPeriodFromRows(rows, Math.max(1, headerRowIdx + 1), sheetName, fileName);
       const activeFy = sheetPeriod.fy ?? DEFAULT_FY_2025_26;
+      const fyEndMonthKey = `${activeFy.endYear}-03`;
       const defaultSheetMonth =
-        sheetPeriod.monthKey || extractMonthFromFileName(fileName, activeFy) || '2025-04';
+        sheetPeriod.monthKey || extractMonthFromFileName(fileName, activeFy) || `${activeFy.startYear}-04`;
 
-      // Detect optional Eligibility / Reason / ITC Availability and Note Type columns
-      let eligibilityCol = -1;
-      let reasonCol = -1;
-      let noteTypeCol = -1;
-      for (let r = Math.max(0, headerRowIdx - 1); r <= Math.min(rows.length - 1, headerRowIdx + 1); r++) {
-        const hdrRow = rows[r] || [];
-        hdrRow.forEach((cell, idx) => {
-          const c = normalizeHeaderCell(cell);
-          if (!c || c.length > 60) return;
-          if (
-            eligibilityCol === -1 &&
-            (c.includes('itc avail') || c.includes('eligib') || c === 'status' || c.includes('itc status'))
-          ) {
-            eligibilityCol = idx;
-          }
-          if (reasonCol === -1 && (c.includes('reason') || c.includes('remark'))) {
-            reasonCol = idx;
-          }
-          if (
-            noteTypeCol === -1 &&
-            (c.includes('note type') || c.includes('doc type') || c.includes('document type'))
-          ) {
-            noteTypeCol = idx;
-          }
-        });
-      }
+      let extraCols = detect8aExtraCols(rows, headerRowIdx, igstCol, cgstCol, sgstCol);
 
       const startRow = Math.max(1, headerRowIdx + 1);
-      const isCdnrSheet = lowerSheet.includes('cdnr') || lowerSheet.includes('credit note');
+      let isCdnrSection = lowerSheet.includes('cdnr') || lowerSheet.includes('credit note');
+      let isAmendedSection = /\b(?:b2ba|cdnra|ecoa)\b/i.test(lowerSheet) || lowerSheet.includes('amend');
       let sheetRows = 0;
       let sheetTaxable = 0;
       let sheetTax = 0;
@@ -4870,47 +4940,106 @@ export async function extractTable8aFile(
         if (row.every((v) => v === '' || v === null || v === undefined)) continue;
         if (isTotalOrColumnNumberRow(row)) continue;
 
-        const taxable = taxableCol >= 0 ? parseNumeric(row[taxableCol]) : 0;
-        const igst = igstCol >= 0 ? parseNumeric(row[igstCol]) : 0;
-        const cgst = cgstCol >= 0 ? parseNumeric(row[cgstCol]) : 0;
-        const sgst = sgstCol >= 0 ? parseNumeric(row[sgstCol]) : 0;
-        if (taxable === 0 && igst === 0 && cgst === 0 && sgst === 0) continue;
+        const firstFewLower = row
+          .slice(0, 10)
+          .map((v) => normalizeHeaderCell(v))
+          .filter(Boolean)
+          .join(' ');
 
-        const entry: TaxBreakdown = { taxableValue: taxable, igst, cgst, sgst };
+        // Handle stacked CSV exports where B2B / B2BA / B2B-CDNR sections follow sequentially
+        if (isCsv) {
+          if (firstFewLower.includes('debit/credit notes') || firstFewLower.includes('credit/debit notes')) {
+            isCdnrSection = true;
+            isAmendedSection = firstFewLower.includes('amendment');
+            continue;
+          }
+          if (firstFewLower.includes('amendments to previously')) {
+            isAmendedSection = true;
+            isCdnrSection = firstFewLower.includes('credit/debit');
+            continue;
+          }
+          if (firstFewLower.includes('taxable value') && (firstFewLower.includes('gstin') || firstFewLower.includes('itc avail'))) {
+            const subSlice = rows.slice(r, Math.min(rows.length, r + 6));
+            const subHdr = findGstr2bHeaderAndCols(subSlice);
+            if (subHdr.headerRowIdx >= 0) {
+              const absHdr = r + subHdr.headerRowIdx;
+              headerRowIdx = absHdr;
+              taxableCol = subHdr.taxableCol;
+              igstCol = subHdr.igstCol;
+              cgstCol = subHdr.cgstCol;
+              sgstCol = subHdr.sgstCol;
+              periodCol = subHdr.periodCol;
+              ({ gstinCol, partyCol, docNoCol, dateCol } = findPortalMetadataCols(rows, absHdr));
+              extraCols = detect8aExtraCols(rows, absHdr, igstCol, cgstCol, sgstCol);
+              r = absHdr;
+              continue;
+            }
+          }
+        }
+
+        // Skip CA working-paper summary footer rows below invoice list (e.g. "Total Purchase As per 8A", "Less: RCM...", "Net ITC...")
+        if (/^(?:less\s*:|net\s+itc|total\s+(?:purchase|itc|of))/i.test(firstFewLower)) {
+          continue;
+        }
+        const gstinVal = gstinCol >= 0 ? String(row[gstinCol] ?? '').trim().toUpperCase() : '';
+        const docVal = docNoCol >= 0 ? String(row[docNoCol] ?? '').trim() : '';
+        if (gstinCol >= 0 && docNoCol >= 0 && !gstinVal && !docVal && /^(?:less|total|net|add|sub)/i.test(firstFewLower)) {
+          continue;
+        }
+
+        const taxable = taxableCol >= 0 ? parseNumeric(row[taxableCol]) : 0;
+        const grossIgst = igstCol >= 0 ? parseNumeric(row[igstCol]) : 0;
+        const grossCgst = cgstCol >= 0 ? parseNumeric(row[cgstCol]) : 0;
+        const grossSgst = sgstCol >= 0 ? parseNumeric(row[sgstCol]) : 0;
+        const {
+          eligibilityCol,
+          reasonCol,
+          noteTypeCol,
+          rcmCol,
+          actualIgstCol,
+          actualCgstCol,
+          actualSgstCol,
+        } = extraCols;
+        const hasDualCols = actualIgstCol >= 0 || actualCgstCol >= 0 || actualSgstCol >= 0;
+        const actualIgst = hasDualCols ? (actualIgstCol >= 0 ? parseNumeric(row[actualIgstCol]) : 0) : grossIgst;
+        const actualCgst = hasDualCols ? (actualCgstCol >= 0 ? parseNumeric(row[actualCgstCol]) : 0) : grossCgst;
+        const actualSgst = hasDualCols ? (actualSgstCol >= 0 ? parseNumeric(row[actualSgstCol]) : 0) : grossSgst;
+
+        const grossTaxSum = round2(grossIgst + grossCgst + grossSgst);
+        const actualTaxSum = round2(actualIgst + actualCgst + actualSgst);
+        if (taxable === 0 && grossTaxSum === 0 && actualTaxSum === 0) continue;
+
+        const grossEntry: TaxBreakdown = { taxableValue: taxable, igst: grossIgst, cgst: grossCgst, sgst: grossSgst };
+        const effectiveEntry: TaxBreakdown = { taxableValue: taxable, igst: actualIgst, cgst: actualCgst, sgst: actualSgst };
+
         const eligVal = eligibilityCol >= 0 ? normalizeHeaderCell(row[eligibilityCol]) : '';
         const reasonVal = reasonCol >= 0 ? normalizeHeaderCell(row[reasonCol]) : '';
+        const rcmVal = rcmCol >= 0 ? normalizeHeaderCell(row[rcmCol]) : '';
+        const isRcmRow =
+          rcmVal === 'y' ||
+          rcmVal === 'yes' ||
+          reasonVal.includes('rev charge') ||
+          reasonVal.includes('reverse charge');
+
         const isPosIneligible =
           reasonVal.includes('place of supply') ||
           /\bpos\b/i.test(reasonVal) ||
           eligVal.includes('place of supply') ||
           /\bpos\b/i.test(eligVal);
         const isIneligible =
-          eligVal === 'no' ||
-          eligVal === 'n' ||
-          eligVal.includes('ineligible') ||
-          eligVal.includes('blocked') ||
-          eligVal.includes('not available') ||
-          isPosIneligible;
+          !isRcmRow &&
+          (eligVal === 'no' ||
+            eligVal === 'n' ||
+            eligVal.includes('ineligible') ||
+            eligVal.includes('blocked') ||
+            eligVal.includes('not available') ||
+            isPosIneligible);
 
         const noteTypeVal = noteTypeCol >= 0 ? normalizeHeaderCell(row[noteTypeCol]) : '';
         const isCreditNoteRow =
-          isCdnrSheet
+          isCdnrSection
             ? !(noteTypeVal.includes('debit') || noteTypeVal === 'dn' || noteTypeVal === 'd')
             : noteTypeVal.includes('credit') || noteTypeVal === 'cn' || noteTypeVal === 'c';
-
-        if (isIneligible) {
-          ineligible = addBreakdowns(ineligible, entry);
-          if (isPosIneligible) {
-            wrongPosIneligible = addBreakdowns(wrongPosIneligible, entry);
-          }
-          ineligibleRows++;
-        } else if (isCreditNoteRow) {
-          creditNotes = addBreakdowns(creditNotes, entry);
-          eligibleRows++;
-        } else {
-          eligibleB2b = addBreakdowns(eligibleB2b, entry);
-          eligibleRows++;
-        }
 
         let rowMonth = defaultSheetMonth;
         if (periodCol >= 0 && row[periodCol] !== '' && row[periodCol] !== null && row[periodCol] !== undefined) {
@@ -4921,25 +5050,65 @@ export async function extractTable8aFile(
           if (parsedDateMonth) rowMonth = adjustIndianFyMonthKey(parsedDateMonth, { fileName });
         }
 
-        items.push({
-          monthKey: rowMonth,
-          docNo: docNoCol >= 0 ? String(row[docNoCol] ?? '').trim() : '',
-          date: dateCol >= 0 ? formatExcelDateScalar(row[dateCol]) : '',
-          partyName: partyCol >= 0 ? String(row[partyCol] ?? '').trim() : '',
-          gstin: gstinCol >= 0 ? String(row[gstinCol] ?? '').trim().toUpperCase() : '',
-          isCreditNote: isCreditNoteRow,
-          isIneligible,
-          taxableValue: round2(taxable),
-          igst: round2(igst),
-          cgst: round2(cgst),
-          sgst: round2(sgst),
-        });
+        const isSupersededZeroRow = hasDualCols && actualTaxSum === 0 && grossTaxSum > 0;
+
+        if (!isAmendedSection && !isCreditNoteRow) {
+          grossB2b = addBreakdowns(grossB2b, grossEntry);
+        }
+
+        if (isRcmRow) {
+          if (!isAmendedSection && !isCreditNoteRow) {
+            rcmExcluded = addBreakdowns(rcmExcluded, grossEntry);
+          }
+          rowCount++;
+          continue;
+        }
+
+        if (isIneligible) {
+          ineligible = addBreakdowns(ineligible, grossEntry);
+          if (isPosIneligible) {
+            wrongPosIneligible = addBreakdowns(wrongPosIneligible, grossEntry);
+          }
+          ineligibleRows++;
+        } else if (isCreditNoteRow) {
+          if (!isSupersededZeroRow) {
+            creditNotes = addBreakdowns(creditNotes, effectiveEntry);
+            if (rowMonth > fyEndMonthKey) {
+              nextFySpillover8c = subtractBreakdowns(nextFySpillover8c, effectiveEntry);
+            }
+            eligibleRows++;
+          }
+        } else {
+          if (!isSupersededZeroRow) {
+            eligibleB2b = addBreakdowns(eligibleB2b, effectiveEntry);
+            if (rowMonth > fyEndMonthKey) {
+              nextFySpillover8c = addBreakdowns(nextFySpillover8c, effectiveEntry);
+            }
+            eligibleRows++;
+          }
+        }
+
+        if (!isSupersededZeroRow) {
+          items.push({
+            monthKey: rowMonth,
+            docNo: docVal,
+            date: dateCol >= 0 ? formatExcelDateScalar(row[dateCol]) : '',
+            partyName: partyCol >= 0 ? String(row[partyCol] ?? '').trim() : '',
+            gstin: gstinVal,
+            isCreditNote: isCreditNoteRow,
+            isIneligible,
+            taxableValue: round2(effectiveEntry.taxableValue),
+            igst: round2(effectiveEntry.igst),
+            cgst: round2(effectiveEntry.cgst),
+            sgst: round2(effectiveEntry.sgst),
+          });
+          const sign = isCreditNoteRow && !isIneligible ? -1 : 1;
+          sheetTaxable = round2(sheetTaxable + sign * effectiveEntry.taxableValue);
+          sheetTax = round2(sheetTax + sign * (effectiveEntry.igst + effectiveEntry.cgst + effectiveEntry.sgst));
+        }
 
         rowCount++;
         sheetRows++;
-        const sign = isCreditNoteRow && !isIneligible ? -1 : 1;
-        sheetTaxable = round2(sheetTaxable + sign * taxable);
-        sheetTax = round2(sheetTax + sign * (igst + cgst + sgst));
       }
 
       if (sheetRows > 0) {
@@ -4958,11 +5127,25 @@ export async function extractTable8aFile(
     scanWorkbookSheets(true);
   }
 
+  const nonRcmIneligGross = subtractBreakdowns(subtractBreakdowns(grossB2b, rcmExcluded), ineligible);
+  const amendedAdjustmentRaw = subtractBreakdowns(nonRcmIneligGross, eligibleB2b);
+  const amendedAdjustment: TaxBreakdown =
+    Math.abs(amendedAdjustmentRaw.taxableValue) > 0.01 ||
+    Math.abs(amendedAdjustmentRaw.igst) > 0.01 ||
+    Math.abs(amendedAdjustmentRaw.cgst) > 0.01 ||
+    Math.abs(amendedAdjustmentRaw.sgst) > 0.01
+      ? amendedAdjustmentRaw
+      : emptyBreakdown();
+
   return {
     eligibleB2b,
     creditNotes,
     ineligible,
     wrongPosIneligible,
+    grossB2b,
+    rcmExcluded,
+    amendedAdjustment,
+    nextFySpillover8c,
     netAvailable8a: {
       taxableValue: round2(eligibleB2b.taxableValue - creditNotes.taxableValue),
       igst: round2(eligibleB2b.igst - creditNotes.igst),
@@ -6632,7 +6815,7 @@ export function buildGstr9WorkingRows(
       : ann2bNet;
   const table8bVal = addBreakdowns(table6bVal, table6hVal);
   const raw8aMinus8b = subtractBreakdowns(table8aVal, table8bVal);
-  const table8cVal = emptyBreakdown();
+  const table8cVal = usable8aReg?.nextFySpillover8c ?? emptyBreakdown();
   const table8dDiff: TaxBreakdown = {
     taxableValue: 0,
     igst: round2(table8aVal.igst - (table8bVal.igst + table8cVal.igst)),
@@ -7142,6 +7325,7 @@ export function buildTable8ReconciliationReport(
   let nextFySpilloverCount = 0;
   let nextFySpilloverTax = 0;
   let nextFySpilloverBd = emptyBreakdown();
+  const nextFySpilloverItems: NonNullable<Table8ReconciliationReport['nextFySpilloverItems']> = [];
 
   for (const row of portal2bItems) {
     const sign = row.isCreditNote ? -1 : 1;
@@ -7167,24 +7351,51 @@ export function buildTable8ReconciliationReport(
       };
     }
   }
-  if (nextFySpilloverCount === 0) {
-    for (const row of table8aItems) {
-      if (row.monthKey > fyEndMonthKey && !row.isIneligible) {
-        const sign = row.isCreditNote ? -1 : 1;
-        nextFySpilloverCount++;
-        nextFySpilloverTax = round2(nextFySpilloverTax + sign * (row.igst + row.cgst + row.sgst));
-        nextFySpilloverBd = {
-          taxableValue: round2(nextFySpilloverBd.taxableValue + sign * row.taxableValue),
-          igst: round2(nextFySpilloverBd.igst + sign * row.igst),
-          cgst: round2(nextFySpilloverBd.cgst + sign * row.cgst),
-          sgst: round2(nextFySpilloverBd.sgst + sign * row.sgst),
-        };
-      }
+  const t8aSpillRows = table8aItems.filter((row) => row.monthKey > fyEndMonthKey && !row.isIneligible);
+  if (t8aSpillRows.length > 0) {
+    // Table 8A explicitly tags next-FY GSTR-2B period rows (e.g. MAY-26 -> Table 8C)
+    nextFySpilloverCount = 0;
+    nextFySpilloverTax = 0;
+    nextFySpilloverBd = emptyBreakdown();
+    for (const row of t8aSpillRows) {
+      const sign = row.isCreditNote ? -1 : 1;
+      const rowTax = round2(sign * (row.igst + row.cgst + row.sgst));
+      nextFySpilloverCount++;
+      nextFySpilloverTax = round2(nextFySpilloverTax + rowTax);
+      nextFySpilloverBd = {
+        taxableValue: round2(nextFySpilloverBd.taxableValue + sign * row.taxableValue),
+        igst: round2(nextFySpilloverBd.igst + sign * row.igst),
+        cgst: round2(nextFySpilloverBd.cgst + sign * row.cgst),
+        sgst: round2(nextFySpilloverBd.sgst + sign * row.sgst),
+      };
+      nextFySpilloverItems.push({
+        docNo: row.docNo,
+        docDate: row.date,
+        partyName: row.partyName,
+        gstin: row.gstin,
+        gstr2bPeriod: row.monthKey,
+        taxableValue: round2(sign * row.taxableValue),
+        igst: round2(sign * row.igst),
+        cgst: round2(sign * row.cgst),
+        sgst: round2(sign * row.sgst),
+        totalTax: rowTax,
+      });
     }
   }
 
   // Core Table 8 Calculations
   const usable8a = hasUsableTable8a(table8aRegister) ? table8aRegister : null;
+  if (
+    nextFySpilloverCount === 0 &&
+    usable8a?.nextFySpillover8c &&
+    (usable8a.nextFySpillover8c.igst !== 0 || usable8a.nextFySpillover8c.cgst !== 0 || usable8a.nextFySpillover8c.sgst !== 0)
+  ) {
+    nextFySpilloverBd = usable8a.nextFySpillover8c;
+    nextFySpilloverTax = round2(
+      nextFySpilloverBd.igst + nextFySpilloverBd.cgst + nextFySpilloverBd.sgst,
+    );
+    nextFySpilloverCount = 1;
+  }
   const t8aSystemSum = gstr9System
     ? gstr9System.table8aAutoItc.igst + gstr9System.table8aAutoItc.cgst + gstr9System.table8aAutoItc.sgst
     : 0;
@@ -7560,10 +7771,75 @@ export function buildTable8ReconciliationReport(
     },
   ];
 
+  // CA 8A-to-3B Net ITC Reconciliation Summary (matches Screenshot 1 R9_8A Summary Format)
+  const makeCaRow = (
+    key: string,
+    particulars: string,
+    bd: TaxBreakdown,
+    rowRole: NonNullable<Table8ReconciliationReport['caSummaryRows']>[number]['rowRole'],
+    note?: string,
+  ): NonNullable<Table8ReconciliationReport['caSummaryRows']>[number] => {
+    const igst = round2(bd.igst);
+    const cgst = round2(bd.cgst);
+    const sgst = round2(bd.sgst);
+    return {
+      key,
+      particulars,
+      taxableValue: round2(bd.taxableValue),
+      igst,
+      cgst,
+      sgst,
+      cess: 0,
+      total: round2(igst + cgst + sgst),
+      rowRole,
+      note,
+    };
+  };
+
+  const gross8aSum = usable8a?.grossB2b ?? (ann2bB2b.hasData ? ann2bB2b.sum : { taxableValue: 0, igst: head8A.igst, cgst: head8A.cgst, sgst: head8A.sgst });
+  const rcm8aSum = usable8a?.rcmExcluded ?? emptyBreakdown();
+  const afterRcm8a = subtractBreakdowns(gross8aSum, rcm8aSum);
+  const amend8aSum = usable8a?.amendedAdjustment ?? emptyBreakdown();
+  const afterAmend8a = subtractBreakdowns(afterRcm8a, amend8aSum);
+  const cdnr8aSum = usable8a?.creditNotes ?? ann2bCdnr.sum;
+  const net8aBd: TaxBreakdown = usable8a
+    ? usable8a.netAvailable8a
+    : { taxableValue: round2(afterAmend8a.taxableValue - cdnr8aSum.taxableValue), igst: head8A.igst, cgst: head8A.cgst, sgst: head8A.sgst };
+  const afterNextFy8c = subtractBreakdowns(net8aBd, nextFySpilloverBd);
+  const rev4bBd = addBreakdowns(ann4B1, ann4B2);
+  const net3bClaimedBd: TaxBreakdown = {
+    taxableValue: round2(afterNextFy8c.taxableValue - rev4bBd.taxableValue),
+    igst: round2(ann6B.igst - rev4bBd.igst),
+    cgst: round2(ann6B.cgst - rev4bBd.cgst),
+    sgst: round2(ann6B.sgst - rev4bBd.sgst),
+  };
+  const consolidated2bDisplay: TaxBreakdown = {
+    taxableValue: afterNextFy8c.taxableValue,
+    igst: ann6B.igst > 0 ? ann6B.igst : afterNextFy8c.igst,
+    cgst: ann6B.cgst > 0 ? ann6B.cgst : afterNextFy8c.cgst,
+    sgst: ann6B.sgst > 0 ? ann6B.sgst : afterNextFy8c.sgst,
+  };
+
+  const caSummaryRows: NonNullable<Table8ReconciliationReport['caSummaryRows']> = [
+    makeCaRow('ca-gross', 'Total Purchase As per 8A Register (Gross B2B)', gross8aSum, 'gross', usable8a ? '8A B2B Gross Tax Amount columns' : 'GSTR-2B B2B Gross'),
+    makeCaRow('ca-less-rcm', 'Less: RCM As per 8A (Supply Attract Reverse Charge = Y)', rcm8aSum, 'less', 'Reported separately in GSTR-9 Table 4G / 6C–6D'),
+    makeCaRow('ca-after-rcm', 'Sub-total (Purchase excl. RCM)', afterRcm8a, 'subtotal'),
+    makeCaRow('ca-less-amend', 'Less: Amended / Ineligible ITC Adjustment (B2B vs B2BA / 8A Summary)', addBreakdowns(amend8aSum, usable8a?.ineligible ?? emptyBreakdown()), 'less', 'Net effect of superseded B2B rows & B2BA / disallowed rows'),
+    makeCaRow('ca-after-amend', 'Sub-total (Adjusted Eligible B2B + B2BA)', afterAmend8a, 'subtotal'),
+    makeCaRow('ca-less-cn', 'Less: Credit Note (B2B-CDNR)', cdnr8aSum, 'less', 'Supplier Credit Notes reducing eligible 8A ITC'),
+    makeCaRow('ca-net-8a', `Net ITC As per 8A Register FY ${financialYear} (= Portal Table 8A)`, net8aBd, 'net8a', 'Matches GSTR-9 Portal Table 8(A)'),
+    makeCaRow('ca-less-8c', 'Less: ITC Claimed in Next FY (Apr–Oct Next FY Spillover = Table 8C)', nextFySpilloverBd, 'less', nextFySpilloverItems.length > 0 ? `${nextFySpilloverItems.length} next-FY GSTR-2B spillover row(s)` : 'FY invoices appearing in Apr–Oct next-FY GSTR-2B'),
+    makeCaRow('ca-2b-consol', `Total ITC of GSTR-2B Consolidated / 3B Table 4(A)(5) (= Table 8B)`, consolidated2bDisplay, 'net2b', 'Matches GSTR-9 Portal Table 8(B) when 6B covers current FY'),
+    makeCaRow('ca-less-4b', 'Less: ITC Reversed / Unclaimed During Year [GSTR-3B Table 4(B)]', rev4bBd, 'less', 'Rules 38, 42, 43 & Sec 17(5) reversals mapped to Table 7(H1)/(H)'),
+    makeCaRow('ca-net-3b', `Net ITC Claimed in GSTR-3B FY ${financialYear} [4(A)(5) - 4(B)]`, net3bClaimedBd, 'net3b', 'Matches Portal Tax Liability & ITC Comparison (3B Considering Reversal)'),
+  ];
+
   return {
     financialYear,
     gstin: taxLiabilitySummary?.gstin,
     coreFormulaRows,
+    caSummaryRows,
+    nextFySpilloverItems,
     workflowChecks,
     workingPaperBridge,
     isReconciledZero,

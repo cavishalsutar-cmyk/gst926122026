@@ -226,6 +226,117 @@ export const Table8BridgeReport: React.FC<Table8BridgeReportProps> = ({
           </table>
         </div>
       </div>
+
+      {/* Section 4: CA 8A-to-3B Net ITC Reconciliation Summary (Screenshot Schedule Format) */}
+      {report.caSummaryRows && report.caSummaryRows.length > 0 && (
+        <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
+          <div className="px-4 py-3 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 bg-slate-50/70">
+            <div>
+              <h3 className="text-sm font-semibold text-slate-900">
+                4. 8A Register to GSTR-3B Net ITC Reconciliation Summary (CA Schedule)
+              </h3>
+              <p className="text-xs text-slate-500 mt-0.5">
+                Step-down schedule from Gross 8A B2B Purchases → Less RCM / Amended / CDNR → Net Table 8A → Less Next-FY 8C → 3B 4(A)(5) &amp; Net after 4(B) Reversals.
+              </p>
+            </div>
+          </div>
+          <div className="overflow-x-auto">
+            <table className="w-full text-left border-collapse">
+              <thead>
+                <tr className="border-b border-slate-200 text-xs font-medium text-slate-500 bg-white">
+                  <th className="py-2.5 px-3 whitespace-nowrap">Particulars</th>
+                  <th className="py-2.5 px-3 text-right whitespace-nowrap">Taxable Value</th>
+                  <th className="py-2.5 px-3 text-right whitespace-nowrap">IGST</th>
+                  <th className="py-2.5 px-3 text-right whitespace-nowrap">CGST</th>
+                  <th className="py-2.5 px-3 text-right whitespace-nowrap">SGST</th>
+                  <th className="py-2.5 px-3 text-right whitespace-nowrap">Cess</th>
+                  <th className="py-2.5 px-3 text-right whitespace-nowrap">Total Tax</th>
+                  <th className="py-2.5 px-3 whitespace-nowrap">Remarks</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100 text-xs">
+                {report.caSummaryRows.map((ca) => {
+                  const rowCls =
+                    ca.rowRole === 'net8a'
+                      ? 'bg-sky-100/80 text-sky-950 font-semibold'
+                      : ca.rowRole === 'net2b'
+                        ? 'bg-slate-100 text-slate-900 font-semibold'
+                        : ca.rowRole === 'net3b'
+                          ? 'bg-emerald-50 text-emerald-950 font-semibold'
+                          : ca.rowRole === 'subtotal' || ca.rowRole === 'gross'
+                            ? 'bg-slate-50/80 text-slate-900 font-medium'
+                            : 'hover:bg-slate-50/70 text-slate-700';
+                  return (
+                    <tr key={ca.key} className={rowCls}>
+                      <td className="py-2 px-3 min-w-[280px]">{ca.particulars}</td>
+                      <td className="py-2 px-3 text-right font-mono tabular-nums whitespace-nowrap">{formatInr(ca.taxableValue)}</td>
+                      <td className="py-2 px-3 text-right font-mono tabular-nums whitespace-nowrap">{formatInr(ca.igst)}</td>
+                      <td className="py-2 px-3 text-right font-mono tabular-nums whitespace-nowrap">{formatInr(ca.cgst)}</td>
+                      <td className="py-2 px-3 text-right font-mono tabular-nums whitespace-nowrap">{formatInr(ca.sgst)}</td>
+                      <td className="py-2 px-3 text-right font-mono tabular-nums whitespace-nowrap">{formatInr(ca.cess)}</td>
+                      <td className="py-2 px-3 text-right font-mono tabular-nums font-semibold whitespace-nowrap">{formatInr(ca.total)}</td>
+                      <td className="py-2 px-3 text-slate-600 min-w-[230px]">{ca.note || '—'}</td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      {/* Section 5: Apr-Oct Next-FY Spillover Invoices (Table 8C Schedule) */}
+      {report.nextFySpilloverItems && report.nextFySpilloverItems.length > 0 && (
+        <div className="bg-white border border-amber-200 rounded-lg overflow-hidden">
+          <div className="px-4 py-3 border-b border-amber-200 flex flex-wrap items-center justify-between gap-2 bg-amber-50/70">
+            <div>
+              <h3 className="text-sm font-semibold text-amber-950">
+                5. Apr–Oct Next-FY GSTR-2B Spillover Invoices (Auto-Mapped to Table 8C)
+              </h3>
+              <p className="text-xs text-amber-800 mt-0.5">
+                Current-FY supplier invoices filed late and reflected in Apr–Oct next-FY GSTR-2B (matches Table 8C deduction).
+              </p>
+            </div>
+            <span className="font-mono text-xs text-amber-900 font-semibold">
+              {report.nextFySpilloverItems.length} invoice(s)
+            </span>
+          </div>
+          <div className="overflow-x-auto">
+            <table className="w-full text-left border-collapse">
+              <thead>
+                <tr className="border-b border-amber-200 text-xs font-medium text-amber-900 bg-white">
+                  <th className="py-2 px-3 whitespace-nowrap">Supplier GSTIN</th>
+                  <th className="py-2 px-3 whitespace-nowrap">Supplier Name</th>
+                  <th className="py-2 px-3 whitespace-nowrap">Invoice / Note No.</th>
+                  <th className="py-2 px-3 whitespace-nowrap">Invoice Date</th>
+                  <th className="py-2 px-3 whitespace-nowrap">2B Period</th>
+                  <th className="py-2 px-3 text-right whitespace-nowrap">Taxable</th>
+                  <th className="py-2 px-3 text-right whitespace-nowrap">IGST</th>
+                  <th className="py-2 px-3 text-right whitespace-nowrap">CGST</th>
+                  <th className="py-2 px-3 text-right whitespace-nowrap">SGST</th>
+                  <th className="py-2 px-3 text-right whitespace-nowrap">Total Tax</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-amber-100 text-xs bg-amber-50/30">
+                {report.nextFySpilloverItems.map((sp, i) => (
+                  <tr key={`${sp.gstin}-${sp.docNo}-${i}`}>
+                    <td className="py-2 px-3 font-mono whitespace-nowrap">{sp.gstin || '—'}</td>
+                    <td className="py-2 px-3 whitespace-nowrap">{sp.partyName || '—'}</td>
+                    <td className="py-2 px-3 font-mono font-medium whitespace-nowrap">{sp.docNo || '—'}</td>
+                    <td className="py-2 px-3 whitespace-nowrap">{sp.docDate || '—'}</td>
+                    <td className="py-2 px-3 font-mono font-semibold text-amber-900 whitespace-nowrap">{sp.gstr2bPeriod}</td>
+                    <td className="py-2 px-3 text-right font-mono tabular-nums whitespace-nowrap">{formatInr(sp.taxableValue)}</td>
+                    <td className="py-2 px-3 text-right font-mono tabular-nums whitespace-nowrap">{formatInr(sp.igst)}</td>
+                    <td className="py-2 px-3 text-right font-mono tabular-nums whitespace-nowrap">{formatInr(sp.cgst)}</td>
+                    <td className="py-2 px-3 text-right font-mono tabular-nums whitespace-nowrap">{formatInr(sp.sgst)}</td>
+                    <td className="py-2 px-3 text-right font-mono tabular-nums font-semibold whitespace-nowrap">{formatInr(sp.totalTax)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

@@ -2517,6 +2517,115 @@ function writeTable8ReconciliationSheet(
     r++;
   });
 
+  // SECTION 4: 8A Register to GSTR-3B Net ITC Reconciliation Summary (CA Schedule)
+  if (report.caSummaryRows && report.caSummaryRows.length > 0) {
+    r += 1;
+    s.mergeCells(`B${r}:I${r}`);
+    s.getCell(`B${r}`).value = '4. 8A Register to GSTR-3B Net ITC Reconciliation Summary (CA Working Schedule)';
+    styleHeaderCell(s.getCell(`B${r}`), 'FF1E293B');
+    r++;
+
+    const hdrCa = ['Particulars', 'Taxable Value', 'IGST', 'CGST', 'SGST', 'Cess', 'Total Tax', 'Reference / Remarks'];
+    ['B', 'C', 'D', 'E', 'F', 'G', 'H', 'I'].forEach((col, idx) => {
+      const cell = s.getCell(`${col}${r}`);
+      cell.value = hdrCa[idx];
+      styleHeaderCell(cell, 'FF334155');
+    });
+    r++;
+
+    const caRowMap = new Map<string, number>();
+    report.caSummaryRows.forEach((ca) => {
+      caRowMap.set(ca.key, r);
+      const bg =
+        ca.rowRole === 'net8a'
+          ? 'FFE0F2FE'
+          : ca.rowRole === 'net2b'
+            ? 'FFF1F5F9'
+            : ca.rowRole === 'net3b'
+              ? 'FFECFDF5'
+              : ca.rowRole === 'subtotal'
+                ? 'FFF8FAFC'
+                : undefined;
+      const bold =
+        ca.rowRole === 'gross' ||
+        ca.rowRole === 'subtotal' ||
+        ca.rowRole === 'net8a' ||
+        ca.rowRole === 'net2b' ||
+        ca.rowRole === 'net3b';
+
+      s.getCell(`B${r}`).value = ca.particulars;
+      styleDataCell(s.getCell(`B${r}`), false, bold, bg);
+
+      const numFields: Array<{ col: string; val: number }> = [
+        { col: 'C', val: round2(ca.taxableValue) },
+        { col: 'D', val: round2(ca.igst) },
+        { col: 'E', val: round2(ca.cgst) },
+        { col: 'F', val: round2(ca.sgst) },
+        { col: 'G', val: round2(ca.cess) },
+      ];
+      numFields.forEach(({ col, val }) => {
+        const cell = s.getCell(`${col}${r}`);
+        if (ca.key === 'ca-after-rcm' && caRowMap.has('ca-gross') && caRowMap.has('ca-less-rcm')) {
+          setFormulaWithResult(cell, `ROUND(${col}${caRowMap.get('ca-gross')}-${col}${caRowMap.get('ca-less-rcm')},2)`, val);
+        } else if (ca.key === 'ca-after-amend' && caRowMap.has('ca-after-rcm') && caRowMap.has('ca-less-amend')) {
+          setFormulaWithResult(cell, `ROUND(${col}${caRowMap.get('ca-after-rcm')}-${col}${caRowMap.get('ca-less-amend')},2)`, val);
+        } else if (ca.key === 'ca-net-8a' && caRowMap.has('ca-after-amend') && caRowMap.has('ca-less-cn')) {
+          setFormulaWithResult(cell, `ROUND(${col}${caRowMap.get('ca-after-amend')}-${col}${caRowMap.get('ca-less-cn')},2)`, val);
+        } else {
+          cell.value = val;
+        }
+        styleDataCell(cell, true, bold, bg);
+      });
+
+      setFormulaWithResult(s.getCell(`H${r}`), `ROUND(SUM(D${r}:G${r}),2)`, round2(ca.total));
+      styleDataCell(s.getCell(`H${r}`), true, true, bg ?? 'FFF8FAFC');
+      s.getCell(`I${r}`).value = ca.note || '';
+      styleDataCell(s.getCell(`I${r}`), false, false, bg);
+      r++;
+    });
+  }
+
+  // SECTION 5: Next-FY Apr-Oct Spillover Invoices (Table 8C Schedule)
+  if (report.nextFySpilloverItems && report.nextFySpilloverItems.length > 0) {
+    r += 1;
+    s.mergeCells(`B${r}:K${r}`);
+    s.getCell(`B${r}`).value = '5. Invoices Reported in Apr–Oct Next-FY GSTR-2B (Table 8C Schedule)';
+    styleHeaderCell(s.getCell(`B${r}`), 'FF1E293B');
+    r++;
+
+    const hdrSpill = ['Supplier GSTIN', 'Supplier Name', 'Invoice / Note No.', 'Invoice Date', 'GSTR-2B Period', 'Taxable Value', 'IGST', 'CGST', 'SGST', 'Total Tax'];
+    ['B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'K'].forEach((col, idx) => {
+      const cell = s.getCell(`${col}${r}`);
+      cell.value = hdrSpill[idx];
+      styleHeaderCell(cell, 'FF334155');
+    });
+    r++;
+
+    report.nextFySpilloverItems.forEach((sp) => {
+      s.getCell(`B${r}`).value = sp.gstin || '—';
+      styleDataCell(s.getCell(`B${r}`), false, true, 'FFFEF3C7');
+      s.getCell(`C${r}`).value = sp.partyName || '—';
+      styleDataCell(s.getCell(`C${r}`), false, false, 'FFFEF3C7');
+      s.getCell(`D${r}`).value = sp.docNo || '—';
+      styleDataCell(s.getCell(`D${r}`), false, true, 'FFFEF3C7');
+      s.getCell(`E${r}`).value = sp.docDate || '—';
+      styleDataCell(s.getCell(`E${r}`), false, false, 'FFFEF3C7');
+      s.getCell(`F${r}`).value = sp.gstr2bPeriod;
+      styleDataCell(s.getCell(`F${r}`), false, true, 'FFFEF3C7');
+      s.getCell(`G${r}`).value = round2(sp.taxableValue);
+      styleDataCell(s.getCell(`G${r}`), true, false, 'FFFEF3C7');
+      s.getCell(`H${r}`).value = round2(sp.igst);
+      styleDataCell(s.getCell(`H${r}`), true, false, 'FFFEF3C7');
+      s.getCell(`I${r}`).value = round2(sp.cgst);
+      styleDataCell(s.getCell(`I${r}`), true, false, 'FFFEF3C7');
+      s.getCell(`J${r}`).value = round2(sp.sgst);
+      styleDataCell(s.getCell(`J${r}`), true, false, 'FFFEF3C7');
+      setFormulaWithResult(s.getCell(`K${r}`), `ROUND(SUM(H${r}:J${r}),2)`, round2(sp.totalTax));
+      styleDataCell(s.getCell(`K${r}`), true, true, 'FFFEF3C7');
+      r++;
+    });
+  }
+
   const widths: Record<string, number> = {
     A: 4,
     B: 42,
@@ -2527,6 +2636,8 @@ function writeTable8ReconciliationSheet(
     G: 16,
     H: 26,
     I: 48,
+    J: 16,
+    K: 18,
   };
   Object.entries(widths).forEach(([col, w]) => {
     s.getColumn(col).width = w;

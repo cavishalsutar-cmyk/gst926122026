@@ -141,6 +141,10 @@ export interface Table8aRegisterSummary {
   creditNotes: TaxBreakdown;
   ineligible: TaxBreakdown;
   wrongPosIneligible?: TaxBreakdown;
+  grossB2b?: TaxBreakdown;
+  rcmExcluded?: TaxBreakdown;
+  amendedAdjustment?: TaxBreakdown;
+  nextFySpillover8c?: TaxBreakdown;
   netAvailable8a: TaxBreakdown;
   rowCount: number;
   eligibleRows: number;
@@ -327,10 +331,38 @@ export interface Table8BridgeRow {
   note?: string;
 }
 
+export interface Table8CaSummaryRow {
+  key: string;
+  particulars: string;
+  taxableValue: number;
+  igst: number;
+  cgst: number;
+  sgst: number;
+  cess: number;
+  total: number;
+  rowRole: 'gross' | 'less' | 'subtotal' | 'net8a' | 'net2b' | 'net3b';
+  note?: string;
+}
+
+export interface Table8SpilloverItem {
+  docNo: string;
+  docDate: string;
+  partyName: string;
+  gstin: string;
+  gstr2bPeriod: string;
+  taxableValue: number;
+  igst: number;
+  cgst: number;
+  sgst: number;
+  totalTax: number;
+}
+
 export interface Table8ReconciliationReport {
   financialYear: string;
   gstin?: string;
   coreFormulaRows: Table8CoreRow[];
+  caSummaryRows?: Table8CaSummaryRow[];
+  nextFySpilloverItems?: Table8SpilloverItem[];
   workflowChecks: Table8WorkflowCheckItem[];
   workingPaperBridge: Table8BridgeRow[];
   isReconciledZero: boolean;
