@@ -2305,7 +2305,7 @@ function findSheetByName(
   return null;
 }
 
-function findGstr2bHeaderAndCols(rows: unknown[][]): {
+function findGstr2bHeaderAndCols(rows: unknown[][], maxScanRows = 50): {
   headerRowIdx: number;
   taxableCol: number;
   igstCol: number;
@@ -2313,7 +2313,18 @@ function findGstr2bHeaderAndCols(rows: unknown[][]): {
   sgstCol: number;
   periodCol: number;
 } {
-  const maxScan = Math.min(35, rows.length);
+  const maxScan = Math.min(maxScanRows, rows.length);
+
+  const countDistinctCols = (...cols: number[]) => new Set(cols.filter((v) => v >= 0)).size;
+
+  const isInstructionFieldRow = (row: unknown[]) => {
+    const joined = row.slice(0, 6).map((v) => normalizeHeaderCell(v)).filter(Boolean).join(' ');
+    return (
+      joined.includes('field name') ||
+      joined.includes('worksheet name') ||
+      joined.includes('gstr-2b table reference')
+    );
+  };
 
   const scanRowCols = (row: unknown[]) => {
     let taxable = -1;
@@ -2321,6 +2332,7 @@ function findGstr2bHeaderAndCols(rows: unknown[][]): {
     let cgst = -1;
     let sgst = -1;
     let period = -1;
+    if (isInstructionFieldRow(row)) return { taxable, igst, cgst, sgst, period };
     for (let c = 0; c < row.length; c++) {
       const cell = normalizeHeaderCell(row[c]);
       if (!cell || cell.length > 75) continue;
@@ -2372,15 +2384,16 @@ function findGstr2bHeaderAndCols(rows: unknown[][]): {
     return { taxable, igst, cgst, sgst, period };
   };
 
-  // Prefer the lowest genuine multi-column header row (or 2-row merged header pair r & r+1) within rows 0..19
+  // Prefer the first genuine multi-column header block (or 2-row merged header pair r & r+1)
   let best = { headerRowIdx: -1, taxableCol: -1, igstCol: -1, cgstCol: -1, sgstCol: -1, periodCol: -1, score: 0 };
 
   for (let r = 0; r < maxScan; r++) {
+    if (best.score >= 3 && r > best.headerRowIdx + 2) break;
     const cur = scanRowCols(rows[r] || []);
     const next = r + 1 < maxScan ? scanRowCols(rows[r + 1] || []) : null;
 
-    // Single row check
-    const curHits = [cur.taxable, cur.igst, cur.cgst, cur.sgst].filter((v) => v >= 0).length;
+    // Single row check (must map to distinct columns!)
+    const curHits = countDistinctCols(cur.taxable, cur.igst, cur.cgst, cur.sgst);
     if (curHits >= 2 && curHits >= best.score) {
       best = {
         headerRowIdx: r,
@@ -2400,7 +2413,7 @@ function findGstr2bHeaderAndCols(rows: unknown[][]): {
       const combCgst = next.cgst >= 0 ? next.cgst : cur.cgst;
       const combSgst = next.sgst >= 0 ? next.sgst : cur.sgst;
       const combPeriod = next.period >= 0 ? next.period : cur.period;
-      const combHits = [combTaxable, combIgst, combCgst, combSgst].filter((v) => v >= 0).length;
+      const combHits = countDistinctCols(combTaxable, combIgst, combCgst, combSgst);
       if (combHits >= 2 && combHits > best.score) {
         best = {
           headerRowIdx: next.igst >= 0 || next.cgst >= 0 || next.sgst >= 0 || next.taxable >= 0 ? r + 1 : r,
@@ -4916,7 +4929,10 @@ export async function extractTable8aFile(
       });
       if (rows.length <= 1) continue;
 
-      let { headerRowIdx, taxableCol, igstCol, cgstCol, sgstCol, periodCol } = findGstr2bHeaderAndCols(rows);
+      let { headerRowIdx, taxableCol, igstCol, cgstCol, sgstCol, periodCol } = findGstr2bHeaderAndCols(
+        rows,
+        Math.min(rows.length, 600),
+      );
       if (taxableCol === -1 && igstCol === -1 && cgstCol === -1 && sgstCol === -1) continue;
 
       let { gstinCol, partyCol, docNoCol, dateCol } = findPortalMetadataCols(rows, headerRowIdx);
@@ -4945,20 +4961,29 @@ export async function extractTable8aFile(
           .map((v) => normalizeHeaderCell(v))
           .filter(Boolean)
           .join(' ');
+        const fullRowLower = row
+          .map((v) => normalizeHeaderCell(v))
+          .filter(Boolean)
+          .join(' ');
 
-        // Handle stacked CSV exports where B2B / B2BA / B2B-CDNR sections follow sequentially
+        // Handle stacked CSV exports where B2B / B2BA / B2B-CDNR / ECO sections follow sequentially
         if (isCsv) {
-          if (firstFewLower.includes('debit/credit notes') || firstFewLower.includes('credit/debit notes')) {
+          if (fullRowLower.includes('debit/credit notes') || fullRowLower.includes('credit/debit notes')) {
             isCdnrSection = true;
-            isAmendedSection = firstFewLower.includes('amendment');
+            isAmendedSection = fullRowLower.includes('amendment');
             continue;
           }
-          if (firstFewLower.includes('amendments to previously')) {
+          if (fullRowLower.includes('amendments to previously') || fullRowLower.includes('amendments to documents')) {
             isAmendedSection = true;
-            isCdnrSection = firstFewLower.includes('credit/debit');
+            isCdnrSection = fullRowLower.includes('credit/debit') || fullRowLower.includes('debit/credit');
             continue;
           }
-          if (firstFewLower.includes('taxable value') && (firstFewLower.includes('gstin') || firstFewLower.includes('itc avail'))) {
+          if (fullRowLower.includes('documents reported by eco')) {
+            isCdnrSection = false;
+            isAmendedSection = fullRowLower.includes('amendments');
+            continue;
+          }
+          if (fullRowLower.includes('taxable value') && (fullRowLower.includes('gstin') || fullRowLower.includes('itc avail'))) {
             const subSlice = rows.slice(r, Math.min(rows.length, r + 6));
             const subHdr = findGstr2bHeaderAndCols(subSlice);
             if (subHdr.headerRowIdx >= 0) {
